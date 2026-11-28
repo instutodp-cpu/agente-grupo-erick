@@ -143,6 +143,69 @@ async function main(){
    }
   }
   console.log('Hermes BI migration isolation: PASS');
+
+  // Production-sized synthetic history; no customer or production data.
+  // Keep this gate on the actual runtime SQL, not a simplified benchmark.
+  await pool.query('TRUNCATE softcom_import.cadastro_de_vendas');
+  await pool.query(`INSERT INTO softcom_import.cadastro_de_vendas
+SELECT CASE WHEN i%2=0 THEN to_char(d,'YYYY-MM-DD') ELSE to_char(d,'DD/MM/YYYY') END,
+ (ARRAY['CALCADOS','SIRINHAEM','MAGAZINE','SPORTS-(DESATIVADO)','ERICK SPORTS','VARIEDADES'])[1+((i/84)%6)::int],
+ (1+(i/504)%148)::text,
+ CASE WHEN i%17=0 THEN 'sim' WHEN i%31=0 THEN NULL WHEN i%37=0 THEN '' ELSE 'false' END,
+ ((100+(i%10000))/100.0)::numeric(18,2)::text
+FROM generate_series(0,439713) AS g(i)
+CROSS JOIN LATERAL (SELECT (date '2019-07-01'+((i%84)::text||' months')::interval+((i/84%28)::text||' days')::interval)::date AS d) s;
+INSERT INTO softcom_import.cadastro_de_vendas SELECT '2011-04-12','CALCADOS','1','false','10.00' FROM generate_series(1,8);
+INSERT INTO softcom_import.cadastro_de_vendas VALUES(NULL,'CALCADOS','1','false','10.00'),('','CALCADOS','1','false','10.00');
+ANALYZE softcom_import.cadastro_de_vendas;`);
+  const analyst=require('../services/api/src/runtime/hermes-analyst-templates');
+  const sellerTemplates=require('../services/api/src/runtime/hermes-seller-templates');
+  const sql=analyst.sqlFor(analyst.sourceConfigFromEnv({
+   HERMES_HISTORY_COMMERCIAL_VIEW:'hermes_history.monthly_commercial_v2'
+  }));
+  const checks=[
+   ['stores',sql.stores,['2025'],6],
+   ['period',sql.period,['2025','CALCADOS'],1],
+   ['compare',sql.compare,['2024','2025','CALCADOS',['01','02','03','04','05','06','07','08','09','10','11','12']],2],
+   ['seller',sellerTemplates.sqlFor('ticket',sellerTemplates.SELLER_SOURCE),['2025','CALCADOS'],10]
+  ];
+  const evidence={};
+  for(const [name,text,values,rows] of checks){
+   evidence[name]=await asRole(pool,'hermes_history_reader',async client=>{
+    await client.query("SET LOCAL statement_timeout='5s'");
+    const started=performance.now();
+    const result=await client.query({text,values,query_timeout:5000});
+    const elapsed=Math.round(performance.now()-started);
+    assert.equal(result.rows.length,rows,name+' cardinality');
+    for(const row of result.rows){
+     assert.equal(BigInt(row.records),BigInt(row.cancelled)+BigInt(row.noncancelled));
+     assert.equal(row.source_last_day,'2026-06-28');
+    }
+    console.log('Hermes BI benchmark: '+name+' '+elapsed+'ms / 5000ms');
+    return result.rows;
+   });
+  }
+  const scoped=evidence.stores.find(r=>r.label==='CALCADOS');
+  for(const column of ['records','cancelled','noncancelled','amount','last_day','source_last_day','scope_last_day']){
+   assert.equal(evidence.period[0][column],scoped[column],column+' period/ranking reconciliation');
+   assert.equal(evidence.compare.find(r=>r.label==='2025')[column],scoped[column],column+' compare/ranking reconciliation');
+  }
+  const totals=await pool.query(`WITH c AS MATERIALIZED (
+    SELECT * FROM hermes_history.monthly_commercial_v2
+   ),seller_rows AS MATERIALIZED (SELECT * FROM hermes_history.monthly_seller_activity_v1),s AS MATERIALIZED (
+    SELECT month,raw_store,sum(registered) AS registered,sum(cancelled) AS cancelled,
+     sum(noncancelled) AS noncancelled,sum(valor_pago_noncancelled_sum) AS amount
+    FROM seller_rows GROUP BY month,raw_store
+   )
+   SELECT (SELECT sum(registered)::text FROM c) AS registered,
+    (SELECT count(DISTINCT month)::int FROM c) AS months,
+    (SELECT count(*)::int FROM c WHERE month BETWEEN '2012-01' AND '2018-12') AS gap_rows,
+    (SELECT count(*)::int FROM c FULL JOIN s USING(month,raw_store)
+      WHERE c.registered IS DISTINCT FROM s.registered OR c.cancelled IS DISTINCT FROM s.cancelled
+       OR c.noncancelled IS DISTINCT FROM s.noncancelled
+       OR c.valor_pago_noncancelled_sum IS DISTINCT FROM s.amount) AS discrepancies`);
+  assert.deepEqual(totals.rows,[{registered:'439722',months:85,gap_rows:0,discrepancies:0}]);
+  console.log('Hermes BI production-sized synthetic reconciliation: PASS');
  }finally{
   await pool.query('DROP VIEW IF EXISTS hermes_history.monthly_seller_activity_v1');
   await pool.query('DROP VIEW IF EXISTS hermes_history.monthly_commercial_v2');

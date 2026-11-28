@@ -63,10 +63,10 @@ const ORDER=Object.freeze({records:'SUM(noncancelled) DESC',money:'SUM(valor_pag
 function sqlFor(metric,relation){
  if(!relation||!RELATION.test(relation))throw Error('seller_source_awaiting_audit');
  if(!Object.hasOwn(ORDER,metric))throw Error('seller_plan_denied');
- return 'SELECT raw_store,seller_code,MIN(seller_label) AS seller_label,SUM(registered)::bigint AS records,'+
+ return 'WITH source_rows AS MATERIALIZED (SELECT * FROM '+relation+') SELECT raw_store,seller_code,MIN(seller_label) AS seller_label,SUM(registered)::bigint AS records,'+
   'SUM(cancelled)::bigint AS cancelled,SUM(noncancelled)::bigint AS noncancelled,'+
   'SUM(valor_pago_noncancelled_sum)::numeric(18,2) AS amount,MAX(last_day) AS last_day,'+
-  '(SELECT MAX(last_day) FROM '+relation+') AS source_last_day FROM '+relation+
+  '(SELECT MAX(last_day) FROM source_rows) AS source_last_day FROM source_rows'+
   ' WHERE (month=$1::text OR (length($1::text)=4 AND LEFT(month,4)=$1::text)) AND ($2::text IS NULL OR raw_store=$2::text)'+
   ' GROUP BY raw_store,seller_code'+(metric==='ticket'?' HAVING SUM(noncancelled)>='+TICKET_MIN_SALES:'')+
   ' ORDER BY '+ORDER[metric]+',raw_store ASC,seller_code ASC LIMIT '+LIMIT;

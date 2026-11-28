@@ -168,14 +168,15 @@ const matchPeriod='(month=$1::text OR (length($1::text)=4 AND LEFT(month,4)=$1::
 // not of the filtered period: "março/2026" ends on 31/03, the source may not.
 function sqlFor(config=sourceConfigFromEnv()){
  const source=config.commercial,productSource=config.products;
+ const sourceRows='WITH source_rows AS MATERIALIZED (SELECT month,raw_store,registered,cancelled,noncancelled,valor_pago_noncancelled_sum,last_day FROM '+source+') ';
  const agg='SUM(registered)::bigint AS records,SUM(cancelled)::bigint AS cancelled,'+
   'SUM(noncancelled)::bigint AS noncancelled,SUM(valor_pago_noncancelled_sum)::numeric(18,2) AS amount,MAX(last_day) AS last_day,'+
-  '(SELECT MAX(last_day) FROM '+source+') AS source_last_day';
- const scopeDay=ref=>'(SELECT MAX(s.last_day) FROM '+source+' s WHERE s.raw_store='+ref+') AS scope_last_day';
+  '(SELECT MAX(last_day) FROM source_rows) AS source_last_day';
+ const scopeDay=ref=>'(SELECT MAX(s.last_day) FROM source_rows s WHERE s.raw_store='+ref+') AS scope_last_day';
  return {
-  period:'SELECT '+agg+','+scopeDay('$2::text')+' FROM '+source+' WHERE '+matchPeriod+' AND ($2::text IS NULL OR raw_store=$2::text)',
-  compare:'SELECT CASE WHEN length($1::text)=4 THEN LEFT(month,4) ELSE month END AS label,'+agg+','+scopeDay('$3::text')+
-   ' FROM '+source+' WHERE (month IN ($1::text,$2::text) OR (length($1::text)=4 AND LEFT(month,4) IN ($1::text,$2::text)))'+
+  period:sourceRows+'SELECT '+agg+','+scopeDay('$2::text')+' FROM source_rows WHERE '+matchPeriod+' AND ($2::text IS NULL OR raw_store=$2::text)',
+  compare:sourceRows+'SELECT CASE WHEN length($1::text)=4 THEN LEFT(month,4) ELSE month END AS label,'+agg+','+scopeDay('$3::text')+
+   ' FROM source_rows WHERE (month IN ($1::text,$2::text) OR (length($1::text)=4 AND LEFT(month,4) IN ($1::text,$2::text)))'+
    ' AND ($3::text IS NULL OR raw_store=$3::text)'+
    ' AND (length($1::text)<>4 OR RIGHT(month,2)=ANY($4::text[]))'+
    ' GROUP BY 1 ORDER BY 1 LIMIT 2',

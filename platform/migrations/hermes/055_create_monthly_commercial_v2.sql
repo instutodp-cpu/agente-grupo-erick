@@ -22,7 +22,7 @@ $role$;
 REVOKE ALL ON SCHEMA hermes_history FROM PUBLIC;
 
 CREATE VIEW hermes_history.monthly_commercial_v2 AS
-WITH raw AS (
+WITH raw AS MATERIALIZED (
   SELECT
     NULLIF(btrim(data_da_venda::text), '') AS date_text,
     NULLIF(btrim(lojaorigem::text), '') AS raw_store,
@@ -30,38 +30,28 @@ WITH raw AS (
     NULLIF(btrim(valor_pago::text), '') AS paid_text
   FROM softcom_import.cadastro_de_vendas
 ),
-normalized AS (
-  SELECT
+-- Parse each distinct imported date once, not once per sale/aggregate.
+-- MATERIALIZED is query-local evaluation, not a persisted materialized view.
+normalized AS MATERIALIZED (
+  SELECT date_text,
     CASE
       WHEN date_text ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}([ T].*)?$'
         THEN replace(left(date_text, 10), '-', '')
       WHEN date_text ~ '^[0-9]{2}/[0-9]{2}/[0-9]{4}([ T].*)?$'
         THEN substr(date_text, 7, 4) || substr(date_text, 4, 2) || substr(date_text, 1, 2)
       ELSE NULL
-    END AS ymd,
-    raw_store,
-    cancelled_text,
-    CASE
-      WHEN paid_text IS NULL THEN 0::numeric
-      WHEN paid_text ~ '^-?[0-9]+([.,][0-9]{1,2})?$'
-        THEN replace(paid_text, ',', '.')::numeric
-      ELSE NULL
-    END AS paid_amount
-  FROM raw
+    END AS ymd
+  FROM (SELECT DISTINCT date_text FROM raw WHERE date_text IS NOT NULL) dates
 ),
 parts AS (
-  SELECT
-    ymd,
+  SELECT date_text, ymd,
     NULLIF(substr(ymd, 1, 4), '')::int AS year_number,
     NULLIF(substr(ymd, 5, 2), '')::int AS month_number,
-    NULLIF(substr(ymd, 7, 2), '')::int AS day_number,
-    raw_store,
-    cancelled_text,
-    paid_amount
+    NULLIF(substr(ymd, 7, 2), '')::int AS day_number
   FROM normalized
 ),
-parsed AS (
-  SELECT
+parsed AS MATERIALIZED (
+  SELECT date_text,
     CASE
       WHEN ymd IS NULL THEN NULL::date
       WHEN year_number NOT BETWEEN 2000 AND extract(year FROM current_date)::int THEN NULL::date
@@ -71,10 +61,7 @@ parsed AS (
       ))::int THEN NULL::date
       WHEN make_date(year_number, month_number, day_number) > current_date THEN NULL::date
       ELSE make_date(year_number, month_number, day_number)
-    END AS sale_day,
-    raw_store,
-    cancelled_text,
-    paid_amount
+    END AS sale_day
   FROM parts
 ),
 valid AS (
@@ -82,8 +69,13 @@ valid AS (
     sale_day,
     raw_store,
     coalesce(cancelled_text IN ('true', '1', 'sim', 's'), false) AS cancelled,
-    paid_amount
-  FROM parsed
+    CASE
+      WHEN paid_text IS NULL THEN 0::numeric
+      WHEN paid_text ~ '^-?[0-9]+([.,][0-9]{1,2})?$'
+        THEN replace(paid_text, ',', '.')::numeric
+      ELSE NULL
+    END AS paid_amount
+  FROM raw JOIN parsed USING (date_text)
   WHERE sale_day IS NOT NULL
     AND raw_store IN (
       'CALCADOS',
