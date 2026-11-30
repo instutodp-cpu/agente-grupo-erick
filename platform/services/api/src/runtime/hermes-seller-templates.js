@@ -24,7 +24,9 @@ const CONTRACT=Object.freeze({grain:'month × raw_store × seller_code',
   registered:'bigint',cancelled:'bigint',noncancelled:'bigint',
   valor_pago_noncancelled_sum:'numeric(18,2)',last_day:'text YYYY-MM-DD'})});
 const METRICS=['records','money','ticket'];
-function sourceFromEnv(env=process.env){
+// The caller hands the environment it read once; no process.env default.
+function sourceFromEnv(env){
+ if(!env||typeof env!=='object')throw Error('seller_source_config_invalid');
  // Validate a supplied relation even while the feature is disabled: a public
  // or raw relation must never become an accepted Hermes source by omission.
  const v=env.HERMES_HISTORY_SELLER_VIEW;

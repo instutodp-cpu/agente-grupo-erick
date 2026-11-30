@@ -12,8 +12,11 @@ const PRODUCT_SOURCES=Object.freeze([PRODUCT_SOURCE]);
 
 // Source switches are reviewed, exact allowlisted relations. A commercial
 // source switch also switches its evidence-derived cut start; an override
-// must match that contract or startup fails closed.
-function sourceConfigFromEnv(env=process.env){
+// must match that contract or startup fails closed. The environment is read
+// once, by the caller (the runner's entry point): no module here reads
+// process.env, so every answer, cache and memory is bound to the sources
+// the runner actually started with.
+function sourceConfigFromEnv(env){
  if(!env||typeof env!=='object')throw Error('history_source_config_invalid');
  const commercial=env.HERMES_HISTORY_COMMERCIAL_VIEW==null||env.HERMES_HISTORY_COMMERCIAL_VIEW===''?
   SOURCE:env.HERMES_HISTORY_COMMERCIAL_VIEW;
@@ -30,6 +33,17 @@ function sourceConfigFromEnv(env=process.env){
  return Object.freeze({commercial,products,cutStarts:Object.freeze({
   commercial:commercialCut,products:'2026-01'
  })});
+}
+// Without an explicit configuration: the V1 source (compatible default).
+const DEFAULT_SOURCES=sourceConfigFromEnv({});
+// A configuration handed around at runtime must be exactly one the
+// allow-listed environment could produce, with its own cut starts.
+function checkSources(config){
+ let canonical;
+ try{canonical=sourceConfigFromEnv({HERMES_HISTORY_COMMERCIAL_VIEW:config?.commercial,
+  HERMES_HISTORY_PRODUCT_VIEW:config?.products});}catch{throw Error('history_source_config_invalid');}
+ if(JSON.stringify(config)!==JSON.stringify(canonical))throw Error('history_source_config_invalid');
+ return canonical;
 }
 const STORES=['CALCADOS','SIRINHAEM','MAGAZINE','SPORTS-(DESATIVADO)','ERICK SPORTS','VARIEDADES'];
 const MONTHS={janeiro:1,fevereiro:2,marco:3,abril:4,maio:5,junho:6,julho:7,agosto:8,setembro:9,outubro:10,novembro:11,dezembro:12};
@@ -165,8 +179,8 @@ function compareWindow(p,c){
 const matchPeriod='(month=$1::text OR (length($1::text)=4 AND LEFT(month,4)=$1::text))';
 // source_last_day is the freshness of the WHOLE view (same view, read-only),
 // not of the filtered period: "março/2026" ends on 31/03, the source may not.
-function sqlFor(config=sourceConfigFromEnv()){
- const source=config.commercial,productSource=config.products;
+function sqlFor(config=DEFAULT_SOURCES){
+ const {commercial:source,products:productSource}=checkSources(config);
  const sourceRows='WITH source_rows AS MATERIALIZED (SELECT month,raw_store,registered,cancelled,noncancelled,valor_pago_noncancelled_sum,last_day FROM '+source+') ';
  const agg='SUM(registered)::bigint AS records,SUM(cancelled)::bigint AS cancelled,'+
   'SUM(noncancelled)::bigint AS noncancelled,SUM(valor_pago_noncancelled_sum)::numeric(18,2) AS amount,MAX(last_day) AS last_day,'+
@@ -197,7 +211,7 @@ function sqlFor(config=sourceConfigFromEnv()){
    " ORDER BY 1,3,2 LIMIT 5000"
  };
 }
-const SQL=Object.freeze(sqlFor());
+const SQL=Object.freeze(sqlFor(DEFAULT_SOURCES));
 function integer(n){
  if(!/^(0|[1-9][0-9]{0,8})$/.test(String(n)))throw Error('analyst_invalid_integer');
  return Number(n);
@@ -230,8 +244,8 @@ function row(r,template){
  }
  return o;
 }
-async function execute(client,params,now=()=>new Date(),c=coverage.BASELINE,env=process.env){
- const cfg=sourceConfigFromEnv(env);
+async function execute(client,params,now=()=>new Date(),c=coverage.BASELINE,sources=DEFAULT_SOURCES){
+ const cfg=checkSources(sources);
  const p=validate(params,c);
  if(typeof client?.query!=='function')throw Error('analyst_no_client');
  const window=compareWindow(p,c);
@@ -252,9 +266,9 @@ async function execute(client,params,now=()=>new Date(),c=coverage.BASELINE,env=
   at:at.toISOString(),plan:p,rows,...(window?{window}:{})};
 }
 // Reads what the sources hold. One bounded query, no parameters.
-async function readCoverage(client,now=()=>Date.now(),env=process.env){
+async function readCoverage(client,now=()=>Date.now(),sources=DEFAULT_SOURCES){
  if(typeof client?.query!=='function')throw Error('analyst_no_client');
- const cfg=sourceConfigFromEnv(env);
+ const cfg=checkSources(sources);
  const res=await client.query({text:sqlFor(cfg).coverage,values:[],query_timeout:5000});
  return coverage.fromRows(res?.rows,now(),{cutStarts:cfg.cutStarts});
 }
@@ -284,8 +298,8 @@ function coverageNotes(p,data,sourceDay,c){
  }
  return [p.period,p.other_period].filter(Boolean).flatMap(x=>coverage.periodNotes(scope,x,who));
 }
-function reply(data,requested,c=coverage.BASELINE,env=process.env){
- const cfg=sourceConfigFromEnv(env);
+function reply(data,requested,c=coverage.BASELINE,sources=DEFAULT_SOURCES){
+ const cfg=checkSources(sources);
  const p=validateShape(requested);
  if(!data||data.tenant_id!==TENANT||data.mode!=='online_aggregate'||
  data.source!==(p.template==='products'?cfg.products:cfg.commercial)||
@@ -420,7 +434,7 @@ function reply(data,requested,c=coverage.BASELINE,env=process.env){
  lines.push('Somente leitura. Sem dados pessoais.');
  return lines.join('\n');
 }
-module.exports={TENANT,SOURCE,PRODUCT_SOURCE,COMMERCIAL_V2_SOURCE,COMMERCIAL_SOURCES,STORES,METRICS,sourceConfigFromEnv,sqlFor,normalize,isPeriod,isPeriodFormat,periodsOf,
+module.exports={TENANT,SOURCE,PRODUCT_SOURCE,COMMERCIAL_V2_SOURCE,COMMERCIAL_SOURCES,DEFAULT_SOURCES,STORES,METRICS,sourceConfigFromEnv,checkSources,sqlFor,normalize,isPeriod,isPeriodFormat,periodsOf,
  safeContext,planQuestion,validateShape,validate,compareWindow,SQL,execute,readCoverage,reply,
  // Shared with templates that reuse the same metrics (seller ranking).
  metric:Object.freeze({ticketOf,measure,format:f,label,coverageNotes})};

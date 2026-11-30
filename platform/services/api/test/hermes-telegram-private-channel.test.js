@@ -1183,12 +1183,17 @@ test('enterprise evidence memory rejects inconsistent comparison dimensions and 
  const at=Date.parse('2026-11-12T02:00:00Z');
  const base={kind:businessEvidence.KIND,tenant_id:businessEvidence.TENANT,scope:'enterprise',
   key:'a'.repeat(24),at:'2026-11-11T02:00:00Z',period:'2026-05',
-  other_period:null,template:'period',metric:'records',source:analyst.SOURCE,
+  other_period:null,template:'period',metric:'records',source:analyst.SOURCE,store:null,window:null,
   summary:'📊 Hermes — análise histórica Grupo Erick\nFonte: agregados históricos verificados'};
  assert.equal(businessEvidence.validEntry(base,at),base);
+ // Written before the structured metadata (no store/window): never offered.
+ const {store:_store,window:_window,...legacy}=base;
+ assert.throws(()=>businessEvidence.validEntry(legacy,at),/memory_entry_denied/);
  for(const changes of [
   {template:'compare'},
   {template:'compare',other_period:'2026-05'},
+  {store:'OUTRA LOJA'},
+  {window:['05']},
   {template:'compare',other_period:'2025'},
   {other_period:'2025-05'},
   {template:'products',period:'2025-05',source:analyst.PRODUCT_SOURCE},
@@ -1204,7 +1209,7 @@ test('enterprise evidence memory restores newest verified observations regardles
  const now=Date.parse('2026-11-12T02:00:00Z');
  const make=(key,at)=>({kind:businessEvidence.KIND,tenant_id:businessEvidence.TENANT,
   scope:'enterprise',key:key.repeat(24),at,period:'2026-05',other_period:null,
-  template:'period',metric:'records',source:analyst.SOURCE,
+  template:'period',metric:'records',source:analyst.SOURCE,store:null,window:null,
   summary:'📊 Hermes — análise histórica Grupo Erick\\nFonte: agregados históricos verificados'});
  const old=make('a','2026-11-02T02:00:00Z');
  const recent=make('b','2026-11-11T02:00:00Z');

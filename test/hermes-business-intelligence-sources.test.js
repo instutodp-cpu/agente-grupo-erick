@@ -101,14 +101,33 @@ test('isolated migration test exercises malformed data and non-superuser applica
   assert.match(sql,/can_insert/);
 });
 
-test('all aggregate consumers accept the reviewed commercial source allowlist',()=>{
+test('every aggregate consumer is bound to the configured source, never to process.env',()=>{
+  const memory=require('../platform/services/api/src/runtime/hermes-business-evidence-memory');
+  const curator=require('../platform/services/api/src/runtime/hermes-automemory-curator');
+  const coverage=require('../platform/services/api/src/runtime/hermes-history-coverage');
+  const v1=analyst.sourceConfigFromEnv({});
+  const v2=analyst.sourceConfigFromEnv({HERMES_HISTORY_COMMERCIAL_VIEW:analyst.COMMERCIAL_V2_SOURCE});
+  const meta={template:'period',metric:'records',period:'2026-05',other_period:null,store:null,window:null};
+  // Same period under both sources: only the configured one is usable.
+  assert.equal(memory.compatible(meta,v2.commercial,coverage.BASELINE,v2),true);
+  assert.equal(memory.compatible(meta,v2.commercial,coverage.BASELINE,v1),false);
+  assert.equal(memory.compatible(meta,v1.commercial,coverage.BASELINE,v1),true);
+  assert.equal(memory.compatible(null,v1.commercial,coverage.BASELINE,v1),false); // legacy
+  const now=Date.parse('2026-11-30T12:00:00Z');
+  const item={kind:'verified_aggregate',source:v2.commercial,aggregate:meta,
+    expires_at:new Date(now+3600000).toISOString()};
+  assert.equal(curator.usable(item,now,{coverage:coverage.BASELINE,sources:v2}),true);
+  assert.equal(curator.usable(item,now,{coverage:coverage.BASELINE,sources:v1}),false);
+  assert.equal(curator.usable({...item,aggregate:undefined},now,{coverage:coverage.BASELINE,sources:v2}),false);
   for(const file of [
     'platform/services/api/src/runtime/hermes-business-evidence-memory.js',
     'platform/services/api/src/runtime/hermes-automemory-curator.js',
     'platform/services/api/src/runtime/hermes-brain-automemory-publication.js',
-    'platform/services/api/src/runtime/hermes-governed-agent.js'
+    'platform/services/api/src/runtime/hermes-governed-agent.js',
+    'platform/services/api/src/runtime/hermes-codex-fallback.js'
   ]){
-    const source=fs.readFileSync(path.join(__dirname,'..',file),'utf8');
-    assert.match(source,/COMMERCIAL_SOURCES/);
+    const source=fs.readFileSync(path.join(__dirname,'..',file),'utf8').replace(/\/\/.*$/gm,'');
+    assert.match(source,/checkSources|compatible|usable|coverage,sources/,file);
+    assert.doesNotMatch(source,/process\.env/,file);
   }
 });

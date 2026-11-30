@@ -268,4 +268,43 @@ A validação desta PR aplicou as migrations no PostgreSQL descartável do CI e 
 
 O cache de cobertura usa um envelope versionado com a configuração allowlisted das fontes e seus cortes. Os testes cobrem ativação V1 → V2, rollback V2 → V1, reinício com a mesma fonte, falha de atualização, leitura desligada e descarte de caches antigos/incompatíveis. Na ausência de uma leitura compatível, permanece somente a cobertura conservadora de base; o histórico ampliado não é liberado pelo cache de outra fonte.
 
-A memória de evidências e a automemória seguem a mesma cobertura das respostas. Com a V2, o agente pode lembrar um período que a V1 e a cobertura de base não têm (ex.: 2019). Essa lembrança é descartada, como uma entrada expirada, quando a cobertura vigente não aceita o período (rollback para a V1 ou só a cobertura de base): nunca vira contexto e nunca faz a leitura falhar. Entrada malformada ou de fonte não autorizada continua derrubando a leitura da memória (falha fechada). A curadoria diária recebe a cobertura do runner; se falhar, mantém a memória anterior, registra `auto_memory_daily` com `status: failed` e o código, tenta de novo no dia seguinte e **não interrompe o loop do Telegram**. Comparações entre anos guardam os meses realmente comparados (ex.: "agosto a dezembro de cada ano"), nunca uma janela fixa.
+### Memória e automemória presas à configuração vigente
+
+O runner lê as flags de fonte **uma vez**, no ponto de entrada
+(`historySourcesFromEnv`), e entrega a mesma configuração validada
+(`checkSources`) a respostas, caches, cobertura e memórias. Nenhum módulo do
+runtime lê `process.env`; sem configuração explícita vale a V1.
+
+- **Metadados estruturados.** Cada evidência guarda modelo, métrica, período,
+  período comparado, loja, fonte e, numa comparação entre anos, os meses
+  comparados. A automemória consolida esses mesmos metadados (`aggregate`) ao
+  lado do texto.
+- **Validação em todo consumidor.** Uma memória só é oferecida se a cobertura
+  e as fontes vigentes a aceitam exatamente como aceitariam a mesma pergunta
+  agora. Isso inclui a fonte (V1 ou V2), os períodos (os da loja, quando a
+  pergunta é por loja) e os mesmos meses comparados. Vale para:
+  - o contexto do agente;
+  - o comando `/memorias` (render);
+  - o fallback do Codex;
+  - a preparação da publicação no Brain.
+
+  O agente também recusa memória de outra fonte.
+- **Rollback V2 → V1 no mesmo dia, falha de curadoria ou reinício:** a
+  automemória já consolidada continua no disco, mas os itens da V2 deixam de
+  ser oferecidos na hora; voltam se a V2 for religada e somem na próxima
+  curadoria.
+- **Legado:** memória sem metadados (gravada antes desta mudança) continua
+  legível, sem derrubar a leitura, mas nunca é oferecida (falha fechada).
+  Decisões confirmadas pelo dono continuam valendo. Item malformado ou de fonte
+  não autorizada continua derrubando a leitura; na publicação, uma
+  proveniência adulterada bloqueia a publicação inteira.
+- **Curadoria diária e cursor do dia (`auto-memory-day.json`):** a leitura do
+  cursor fica dentro do mesmo tratamento de falha da curadoria. Cursor ilegível
+  ou curadoria com falha:
+  - mantém a memória anterior (revalidada a cada leitura);
+  - grava `status: failed` no cursor;
+  - registra `auto_memory_daily` com o código uma vez;
+  - tenta de novo no dia seguinte;
+  - **não interrompe o loop do Telegram**.
+- Comparações entre anos guardam os meses realmente comparados (ex.: "agosto
+  a dezembro de cada ano"), nunca uma janela fixa.

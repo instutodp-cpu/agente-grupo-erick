@@ -10,9 +10,11 @@ const ALLOWED=new Set(['codex_login_quota_exhausted','codex_login_rate_limited',
  'openrouter_daily_quota','openrouter_response_invalid',
  'openrouter_output_oversize']);
 function permitted(code){return ALLOWED.has(code);}
-function compose({store,question,code,now=Date.now()}={}){
+// coverage and sources: what the runner answers with right now. Only memory
+// compatible with them is offered (no V2 aggregate after a rollback to V1).
+function compose({store,question,code,now=Date.now(),coverage,sources}={}){
  if(!permitted(code))throw Error('fallback_reason_denied');
- const entries=JSON.parse(memory.context(store,question,now));
+ const entries=JSON.parse(memory.context(store,question,now,{coverage,sources}));
  if(!entries.length)throw Error('fallback_no_relevant_verified_memory');
  const items=[];
  for(const e of entries){

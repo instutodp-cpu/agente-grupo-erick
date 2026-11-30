@@ -22,6 +22,20 @@
   não mais a janela fixa "jan–mai".
 - Removida a constante `CUT_STARTS` (sem uso): o corte de cada fonte vem de
   `sourceConfigFromEnv`.
+- Automemória presa à configuração vigente: após rollback V2 → V1 no mesmo
+  dia (ou com a curadoria falhando), o `/memorias`, o contexto do agente, o
+  fallback do Codex e a publicação no Brain ainda ofereciam evidências da V2
+  já consolidadas. Agora evidências e automemória guardam metadados
+  estruturados (período, período comparado, loja, fonte e meses comparados) e
+  cada consumidor os revalida contra a cobertura e as fontes vigentes. Memória
+  sem metadados (legado) nunca é oferecida; decisões confirmadas pelo dono
+  continuam.
+- A leitura do cursor diário da automemória entrou no tratamento de falha da
+  curadoria: cursor ilegível é auditado e reescrito, sem parar o loop.
+- Sem `process.env` implícito: as flags de fonte são lidas uma vez pelo
+  runner (`historySourcesFromEnv`) e a configuração validada (`checkSources`)
+  é passada a respostas, caches, cobertura, agente, canal, resumo matinal e
+  memórias; sem configuração vale a V1.
 
 ## 2026-11-26 — Semana 5: integração Linx em Simulation First
 
