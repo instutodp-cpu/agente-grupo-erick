@@ -396,16 +396,30 @@ async function pollOnce({stateDir,api,query,clock=()=>Date.now(),
   const today=new Date(clock()).toISOString().slice(0,10);
   const cursor=loadState(stateDir,'auto-memory-day.json');
   if(cursor?.day!==today||cursor?.policy_version!==2){
-   const next=autoMemory.curate({
-    ownerDecisions:loadState(stateDir,'owner-decisions.json'),
-    businessEvidence:loadState(stateDir,'business-evidence-memory.json'),
-    previous:loadState(stateDir,'auto-memory.json'),now:clock(),
-    policy:{enabled:true,tenant_id:'grupo_erick',decisions:true,aggregates:true}
-   });
-   saveState(stateDir,'auto-memory.json',next);
-   saveState(stateDir,'auto-memory-day.json',{day:today,policy_version:2});
-   audit(stateDir,{event:'auto_memory_daily',at:new Date(clock()).toISOString(),
-    count:next.items.length});
+   // AutoMemory is optional: a failed curation keeps the previous memory,
+   // is audited once and retried the next day. It fails closed for memory
+   // only and never stops the Telegram loop (nor is it a Telegram error to retry).
+   try{
+    const next=autoMemory.curate({
+     ownerDecisions:loadState(stateDir,'owner-decisions.json'),
+     businessEvidence:loadState(stateDir,'business-evidence-memory.json'),
+     previous:loadState(stateDir,'auto-memory.json'),now:clock(),
+     policy:{enabled:true,tenant_id:'grupo_erick',decisions:true,aggregates:true},
+     coverage:historyCoverage
+    });
+    saveState(stateDir,'auto-memory.json',next);
+    saveState(stateDir,'auto-memory-day.json',{day:today,policy_version:2});
+    audit(stateDir,{event:'auto_memory_daily',at:new Date(clock()).toISOString(),
+     count:next.items.length});
+   }catch(error){
+    const code=error instanceof Error&&/^[a-z][a-z0-9_]{2,62}$/.test(error.message)?
+     error.message:'auto_memory_failed';
+    try{
+     saveState(stateDir,'auto-memory-day.json',{day:today,policy_version:2,status:'failed'});
+     audit(stateDir,{event:'auto_memory_daily',at:new Date(clock()).toISOString(),
+      status:'failed',code});
+    }catch{}
+   }
   }
  }
  const queryBrainLimited=async term=>{

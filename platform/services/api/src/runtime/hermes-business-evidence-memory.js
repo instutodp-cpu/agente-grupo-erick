@@ -35,9 +35,9 @@ function normalizeEntry(data,plan,now=Date.now()){
    template:p.template,metric:p.metric,source:data.source,
    summary};
 }
-// Periods are checked against the coverage read from the source (default:
-// the last verified one), like any fresh question.
-function validEntry(e,now=Date.now(),coverage=coverageModel.BASELINE){
+// The shape, provenance and source of an entry never depend on coverage: a
+// malformed or foreign entry fails closed for the whole store.
+function wellFormed(e,now){
  if(!shape(e,['kind','tenant_id','scope','key','at','period','other_period','template','metric','source','summary'])||
  e.kind!==KIND||e.tenant_id!==TENANT||e.scope!=='enterprise'||
  typeof e.key!=='string'||!/^[a-f0-9]{24}$/.test(e.key)||
@@ -47,14 +47,24 @@ function validEntry(e,now=Date.now(),coverage=coverageModel.BASELINE){
  !e.summary.startsWith('📊 Hermes')||
  !['period','compare','stores','products'].includes(e.template)||
  !analyst.METRICS.includes(e.metric)||
- !(e.template==='products'?coverageModel.accepts(coverageModel.scopeOf(coverage,'products'),e.period):
-  analyst.isPeriod(e.period,coverage))||
- e.other_period!==null&&(typeof e.other_period!=='string'||!analyst.isPeriod(e.other_period,coverage))||
+ !analyst.isPeriodFormat(e.period)||
+ e.other_period!==null&&!analyst.isPeriodFormat(e.other_period)||
  (e.template==='compare'&&(e.other_period===null||
   e.other_period===e.period||e.other_period.length!==e.period.length))||
  (e.template!=='compare'&&e.other_period!==null)||
  (e.template==='products'&&e.metric==='ticket')||
  !isAggregateSource(e.template,e.source))throw Error('memory_entry_denied');
+ return e;
+}
+// Periods are checked against the coverage read from the source (default:
+// the last verified one), like any fresh question.
+function covered(e,coverage=coverageModel.BASELINE){
+ return e.template==='products'?coverageModel.accepts(coverageModel.scopeOf(coverage,'products'),e.period):
+  analyst.isPeriod(e.period,coverage)&&(e.other_period===null||analyst.isPeriod(e.other_period,coverage));
+}
+function validEntry(e,now=Date.now(),coverage=coverageModel.BASELINE){
+ wellFormed(e,now);
+ if(!covered(e,coverage))throw Error('memory_entry_denied');
  return e;
 }
 function validStore(store,now=Date.now(),coverage){
@@ -63,9 +73,12 @@ function validStore(store,now=Date.now(),coverage){
   store.schema!==SCHEMA||store.tenant_id!==TENANT||store.scope!=='enterprise'||
   !Array.isArray(store.entries)||store.entries.length>MAX_ENTRIES)throw Error('memory_store_denied');
  const keys=new Set();
- for(const e of store.entries){validEntry(e,now,coverage);if(keys.has(e.key))throw Error('memory_duplicate');keys.add(e.key);}
- // Expired but otherwise valid entries must be evicted, never poison future reads.
- return {...store,entries:store.entries.filter(e=>now-Date.parse(e.at)<=MAX_AGE_MS)
+ for(const e of store.entries){wellFormed(e,now);if(keys.has(e.key))throw Error('memory_duplicate');keys.add(e.key);}
+ // Expired but otherwise valid entries must be evicted, never poison future
+ // reads. So must a period the current coverage does not accept (e.g. 2019
+ // remembered from the V2 source, read after a rollback to the V1 source or
+ // while only the baseline coverage holds): it is never offered as context.
+ return {...store,entries:store.entries.filter(e=>now-Date.parse(e.at)<=MAX_AGE_MS&&covered(e,coverage))
   .sort((a,b)=>Date.parse(b.at)-Date.parse(a.at)||a.key.localeCompare(b.key))};
 }
 function observe(store,data,plan,now=Date.now(),coverage){

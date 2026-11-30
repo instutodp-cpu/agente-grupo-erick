@@ -1,5 +1,28 @@
 # CHANGELOG.md
 
+## 2026-11-30 — Fontes comerciais V2 e atividade de vendedores (PR #588)
+
+### Adicionado
+
+- Migrations `055_create_monthly_commercial_v2.sql` e
+  `056_create_monthly_seller_activity_v1.sql`: agregados privados em
+  `hermes_history`, só `SELECT` para `hermes_history_reader`, V1 preservada.
+  Aplicação manual e revisada; a troca para a V2 e o ranking de vendedores
+  são opt-in (`HERMES_HISTORY_COMMERCIAL_VIEW`, `HERMES_HISTORY_SELLER_ENABLED`
+  + `HERMES_HISTORY_SELLER_VIEW`).
+
+### Corrigido
+
+- Memória de evidências e automemória com a V2: um período lembrado que a
+  cobertura vigente não aceita (ex.: 2019 depois de voltar à V1) é descartado
+  em vez de fazer a curadoria diária falhar dentro do loop do Telegram, o que
+  encerrava o bot. A curadoria usa a cobertura do runner; falha da curadoria é
+  auditada e não interrompe o loop.
+- Comparações entre anos na automemória guardam os meses realmente comparados,
+  não mais a janela fixa "jan–mai".
+- Removida a constante `CUT_STARTS` (sem uso): o corte de cada fonte vem de
+  `sourceConfigFromEnv`.
+
 ## 2026-11-26 — Semana 5: integração Linx em Simulation First
 
 ### Adicionado

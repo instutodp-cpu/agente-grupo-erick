@@ -37,8 +37,14 @@ function compactVerifiedEvidence(summary){
  const measured=lines.filter(x=>x.startsWith('• '));
  if(!heading||!measured.length)throw Error('memory_metrics_missing');
  const result=[heading],limit=410;
- if(lines.some(x=>x.startsWith('📅 Cobertura equivalente:')))
-  result.push('Cobertura: jan–mai completos em ambos os anos.');
+ // A year comparison states the months it actually compared (from the
+ // source coverage, e.g. "agosto a dezembro"), never a fixed window.
+ const window=lines.find(x=>x.startsWith('📅 Cobertura equivalente:'));
+ if(window){
+  const months=/^📅 Cobertura equivalente: (.{3,160}?) de cada ano\b/.exec(window)?.[1];
+  if(!months||forbidden.test(months))throw Error('memory_window_missing');
+  result.push('Cobertura: '+months+' de cada ano (meses com dados contínuos nos dois anos).');
+ }
  for(const line of measured){
   if(line.length>300||forbidden.test(line))continue;
   if(result.join(' | ').length+3+line.length>limit)continue;
@@ -48,7 +54,9 @@ function compactVerifiedEvidence(summary){
   throw Error('memory_metrics_omitted');
  return result.join(' | ');
 }
-function curate({ownerDecisions,businessEvidence,previous=null,now=Date.now(),policy}={}){
+// coverage: the same history coverage the runner answers with, so a period
+// remembered from a wider source (V2) is judged like a fresh question.
+function curate({ownerDecisions,businessEvidence,previous=null,now=Date.now(),policy,coverage}={}){
  if(!Number.isSafeInteger(now)||!policy||policy.enabled!==true||
    policy.tenant_id!==TENANT||typeof policy.decisions!=='boolean'||
    typeof policy.aggregates!=='boolean')throw Error('autocurated_policy_denied');
@@ -67,7 +75,7 @@ function curate({ownerDecisions,businessEvidence,previous=null,now=Date.now(),po
   }
  }
  if(policy.aggregates){
-  for(const e of evidence.validStore(businessEvidence,now).entries){
+  for(const e of evidence.validStore(businessEvidence,now,coverage).entries){
    const at=Date.parse(e.at);
    if(at>now||now-at>=14*DAY)continue;
    let text;

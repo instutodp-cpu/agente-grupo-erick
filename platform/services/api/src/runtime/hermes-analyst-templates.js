@@ -39,10 +39,9 @@ const METRICS=['records','cancelled','money','ticket'];
 // it is a separate check against the coverage read from the source.
 const isPeriodFormat=p=>typeof p==='string'&&(/^20[0-9]{2}$/.test(p)||coverage.validMonth(p));
 const sales=(c,store=null)=>coverage.scopeOf(c,'commercial',store);
-// The views' first months are cuts of continuous data (per the Supabase
-// audit the source table holds sales before 2025-01 and before 2026-01),
-// so those first months are complete. A new view must state its own.
-const CUT_STARTS=Object.freeze({commercial:'2025-01',products:'2026-01'});
+// Each source's cut start (first month complete because the view cuts
+// continuous data) lives with the source in sourceConfigFromEnv: V1 2025-01,
+// V2 none (its first months are partial), products 2026-01.
 const productScope=c=>coverage.scopeOf(c,'products');
 const isPeriod=(p,c)=>isPeriodFormat(p)&&coverage.accepts(sales(c),p);
 const YEAR='(20[0-9]{2})';
@@ -421,7 +420,7 @@ function reply(data,requested,c=coverage.BASELINE,env=process.env){
  lines.push('Somente leitura. Sem dados pessoais.');
  return lines.join('\n');
 }
-module.exports={TENANT,SOURCE,PRODUCT_SOURCE,COMMERCIAL_V2_SOURCE,COMMERCIAL_SOURCES,STORES,METRICS,CUT_STARTS,sourceConfigFromEnv,sqlFor,normalize,isPeriod,isPeriodFormat,periodsOf,
+module.exports={TENANT,SOURCE,PRODUCT_SOURCE,COMMERCIAL_V2_SOURCE,COMMERCIAL_SOURCES,STORES,METRICS,sourceConfigFromEnv,sqlFor,normalize,isPeriod,isPeriodFormat,periodsOf,
  safeContext,planQuestion,validateShape,validate,compareWindow,SQL,execute,readCoverage,reply,
  // Shared with templates that reuse the same metrics (seller ranking).
  metric:Object.freeze({ticketOf,measure,format:f,label,coverageNotes})};
