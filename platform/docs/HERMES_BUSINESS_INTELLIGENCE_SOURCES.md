@@ -86,7 +86,10 @@ ORDER BY 1, 3, 2 LIMIT 5000
 
 Isso vira **trechos contínuos** (ex.: `abril/2011` e `julho/2019 a
 junho/2026`), para o grupo e para cada loja, guardados em
-`history-coverage.json` com a hora da leitura. Se a leitura falhar, vale a
+`history-coverage.json` com a hora da leitura e a identidade das fontes e de
+seus cortes (`CUT_STARTS`). Trocar V1/V2 ou voltar à V1 invalida o cache de
+outra configuração e força nova leitura; snapshots antigos sem identidade
+também são descartados. Se a leitura falhar, só vale a cobertura da mesma configuração,
 guardada por até 7 dias; depois, a cobertura **verificada antes da semana 4**
 (vendas 2025-01 a 2026-06, até 08/06/2026; produtos 2026). Período fora dela é
 recusado sem consulta.
@@ -261,4 +264,6 @@ Esta frente adiciona migrations versionadas, sem substituir a fonte antiga:
 - `cancelado` só é cancelado para `true`, `1`, `sim` ou `s`; valores nulos, vazios e desconhecidos contam como não cancelados. Datas impossíveis, anteriores a 2000 ou futuras não entram na view. Registros com `valor_pago` inválido permanecem nas contagens e não entram na soma.
 - O rollback é manual, versionado e limitado às views novas.
 
-A validação desta PR aplica as migrations somente no PostgreSQL descartável do CI, com papel de migração não superusuário equivalente ao ambiente Supabase; não consulta o Supabase produtivo e não altera VPS, Linx, crediário ou views públicas.
+A validação desta PR aplicou as migrations no PostgreSQL descartável do CI e em uma branch Supabase isolada, somente com dados sintéticos e papel de migração não superusuário. A branch de validação foi removida após os testes. As verificações no projeto produtivo foram somente leitura; nenhuma migration, alteração de dados, VPS, Linx, crediário ou view pública foi aplicada nesta frente. Evidências e limitações estão na descrição da PR #588.
+
+O cache de cobertura usa um envelope versionado com a configuração allowlisted das fontes e seus cortes. Os testes cobrem ativação V1 → V2, rollback V2 → V1, reinício com a mesma fonte, falha de atualização, leitura desligada e descarte de caches antigos/incompatíveis. Na ausência de uma leitura compatível, permanece somente a cobertura conservadora de base; o histórico ampliado não é liberado pelo cache de outra fonte.

@@ -258,6 +258,74 @@ test('the coverage keeper reads once a day, keeps a stored reading, then falls b
   assert.equal(await off.current(),coverage.BASELINE);
  }finally{fs.rmSync(state,{recursive:true,force:true})}
 });
+
+test('coverage snapshots are bound to the source and cut contract across activation and rollback',async()=>{
+ const state=dir(),v1={},v2={HERMES_HISTORY_COMMERCIAL_VIEW:analyst.COMMERCIAL_V2_SOURCE};
+ let reads=0;
+ const make=(environment)=>runner.createCoverageKeeper({stateDir:state,liveEnabled:true,clock:()=>NOW,environment,
+  readLive:async()=>{
+   reads++;
+   const config=analyst.sourceConfigFromEnv(environment);
+   const rows=realRows().filter(r=>r.scope!=='commercial'||config.commercial===analyst.COMMERCIAL_V2_SOURCE||r.month>='2025-01');
+   return coverage.fromRows(rows,NOW,{cutStarts:config.cutStarts});
+  }});
+ try{
+  const first=await make(v1).current();
+  assert.equal(first.commercial.runs[0].first,'2025-01');
+  await make(v1).current();assert.equal(reads,1); // matching restart reuses the snapshot
+  const expanded=await make(v2).current();
+  assert.equal(reads,2);assert.equal(expanded.commercial.runs[0].first,'2011-04');
+  await make(v2).current();assert.equal(reads,2);
+  const rolledBack=await make(v1).current();
+  assert.equal(reads,3);assert.equal(rolledBack.commercial.runs[0].first,'2025-01');
+  assert.equal(analyst.planQuestion('quanto vendemos em março de 2020?',null,rolledBack),null);
+  const saved=runner.loadState(state,'history-coverage.json');
+  assert.equal(saved.version,1);
+  assert.equal(saved.source_key,JSON.stringify(analyst.sourceConfigFromEnv(v1)));
+  assert.deepEqual(saved.coverage,rolledBack);
+  assert.ok(fs.statSync(path.join(state,'history-coverage.json')).size<8192);
+ }finally{fs.rmSync(state,{recursive:true,force:true})}
+});
+test('source changes never reuse incompatible coverage when refresh fails or live reads are disabled',async()=>{
+ const state=dir(),v1={},v2={HERMES_HISTORY_COMMERCIAL_VIEW:analyst.COMMERCIAL_V2_SOURCE};
+ try{
+  for(const [oldEnv,newEnv] of [[v1,v2],[v2,v1]]){
+   for(const liveEnabled of [false,true]){
+    runner.saveState(state,'history-coverage.json',{version:1,
+     source_key:JSON.stringify(analyst.sourceConfigFromEnv(oldEnv)),coverage:real});
+    let reads=0;
+    const keeper=runner.createCoverageKeeper({stateDir:state,liveEnabled,clock:()=>NOW,environment:newEnv,
+     readLive:async()=>{reads++;throw Error('db_down')}});
+    assert.equal(await keeper.current(),coverage.BASELINE);
+    assert.equal(await keeper.current(),coverage.BASELINE);
+    assert.equal(reads,liveEnabled?1:0);
+   }
+  }
+ }finally{fs.rmSync(state,{recursive:true,force:true})}
+});
+test('legacy, unknown-version and cut-mismatched coverage snapshots are discarded',async()=>{
+ const state=dir(),config=analyst.sourceConfigFromEnv({});
+ try{
+  for(const saved of [real,
+   {version:2,source_key:JSON.stringify(config),coverage:real},
+   {version:1,source_key:JSON.stringify({...config,cutStarts:{...config.cutStarts,commercial:null}}),coverage:real}]){
+   runner.saveState(state,'history-coverage.json',saved);
+   assert.equal(runner.storedCoverage(state,NOW,config),null);
+   let reads=0;
+   const keeper=runner.createCoverageKeeper({stateDir:state,liveEnabled:true,clock:()=>NOW,environment:{},
+    readLive:async()=>{reads++;return real}});
+   assert.deepEqual(await keeper.current(),real);assert.equal(reads,1);
+  }
+ }finally{fs.rmSync(state,{recursive:true,force:true})}
+});
+test('coverage keeper rejects invalid source configuration before reading or accepting a snapshot',()=>{
+ for(const environment of [{HERMES_HISTORY_COMMERCIAL_VIEW:'public.unreviewed'},
+  {HERMES_HISTORY_COMMERCIAL_VIEW:analyst.COMMERCIAL_V2_SOURCE,HERMES_HISTORY_COMMERCIAL_CUT_START:'2025-01'}]){
+  assert.throws(()=>runner.createCoverageKeeper({stateDir:'unused',liveEnabled:false,clock:()=>NOW,environment,
+   readLive:async()=>{throw Error('MUST_NOT_READ')}}),/history_(commercial_source_invalid|cut_start_mismatch)/);
+ }
+});
+
 test('a question about 2020 is answered once the source coverage holds it; 2015 never is',async()=>{
  const state=dir();
  runner.saveState(state,'owner.json',{owner_id:700});

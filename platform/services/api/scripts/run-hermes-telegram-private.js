@@ -268,28 +268,32 @@ function claimHistoryQuery(stateDir,now,limit){
 // source by the main loop, never inside a message: one bounded metadata query
 // per day after a success, a retry after 6 h on failure, outside the
 // question quota. It is kept in history-coverage.json; a stored reading up to
-// 7 days old survives a failed refresh, then the last verified coverage
-// applies, so periods beyond what was verified stay refused (fail closed).
+// 7 days old survives a failed refresh only for the same source/cut contract.
+// Legacy or mismatched snapshots are ignored, including on rollback. Then
+// the conservative baseline applies; unverified historical periods stay refused.
 const COVERAGE_REFRESH_MS=24*3600000,COVERAGE_RETRY_MS=6*3600000,COVERAGE_MAX_AGE_MS=7*24*3600000;
-function storedCoverage(stateDir,now){
+function storedCoverage(stateDir,now,sourceConfig=analyst.sourceConfigFromEnv()){
  try{
   const saved=loadState(stateDir,'history-coverage.json');
-  const c=saved?coverageModel.validate(saved,now):null;
+  if(saved?.version!==1||saved.source_key!==JSON.stringify(sourceConfig))return null;
+  const c=coverageModel.validate(saved.coverage,now);
   const age=c?now-Date.parse(c.read_at):Infinity;
   return c&&age>=0&&age<COVERAGE_MAX_AGE_MS?{coverage:c,age}:null;
  }catch{return null;}
 }
-function createCoverageKeeper({stateDir,readLive,liveEnabled,clock}){
+function createCoverageKeeper({stateDir,readLive,liveEnabled,clock,environment=process.env}){
+ const sourceConfig=analyst.sourceConfigFromEnv(environment);
+ const sourceKey=JSON.stringify(sourceConfig);
  let nextAttempt=0;
  return {async current(){
   const now=clock();
-  const stored=storedCoverage(stateDir,now);
+  const stored=storedCoverage(stateDir,now,sourceConfig);
   if(stored&&stored.age<COVERAGE_REFRESH_MS)return stored.coverage;
   if(liveEnabled&&now>=nextAttempt){
    nextAttempt=now+COVERAGE_RETRY_MS;
    try{
     const fresh=coverageModel.validate(await readLive({shape:'coverage',tenant_id:'grupo_erick'}),now);
-    saveState(stateDir,'history-coverage.json',fresh);
+    saveState(stateDir,'history-coverage.json',{version:1,source_key:sourceKey,coverage:fresh});
     // Months only (first, last, number of runs: gaps), never values.
     audit(stateDir,{at:new Date(now).toISOString(),event:'history_coverage',
      first_month:fresh.commercial.runs[0].first,last_month:fresh.commercial.runs.at(-1).last,
@@ -802,7 +806,7 @@ async function runForever({environment=process.env,fetchImpl=globalThis.fetch,
  audit(dir,{at:new Date(clock()).toISOString(),event:'gateway_started',
   stage:'staging',writes_enabled:false});
  const liveEnabled=environment.HERMES_HISTORY_LIVE_ENABLED==='true';
- const coverageKeeper=createCoverageKeeper({stateDir:dir,readLive,liveEnabled,clock});
+ const coverageKeeper=createCoverageKeeper({stateDir:dir,readLive,liveEnabled,clock,environment});
  // Same allow-listed configuration the live query uses; off when unset.
  const creditSources=receivables.sourcesFromEnv(environment);
  const sellerSource=sellerTemplates.sourceFromEnv(environment);
