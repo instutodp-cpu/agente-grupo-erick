@@ -1,5 +1,32 @@
 # CHANGELOG.md
 
+## 2026-11-30 — Views V2: SQL revisado e procedimento de aplicação em produção
+
+### Alterado
+
+- Migrations `055` e `056` (ainda não aplicadas em produção), com o mesmo corpo
+  das views, depois da pré-validação somente leitura de 30/11 em produção:
+  - `security_barrier = true`, como a V1 e a view de produtos existentes;
+  - revogação também do `service_role`. Os privilégios padrão do Supabase
+    podem concedê-lo, e no ensaio de pior caso a versão anterior deixava
+    `service_role=arwdDxt` nas views novas;
+  - bloco de verificação antes do `COMMIT` (dono, `security_barrier`, ACL só
+    com o dono e `SELECT` do leitor, sem acesso à tabela bruta): qualquer
+    desvio aborta a transação.
+
+### Adicionado
+
+- `platform/docs/HERMES_BI_V2_PRODUCTION_APPLICATION.md`: procedimento para a
+  frente do ChatGPT. Cobre pré-validação, aplicação, permissões antes e depois,
+  reconciliação V1 × V2 e vendedores × comercial, benchmark com as consultas
+  exatas do Hermes, critérios de aceite A1–A12, isolamento, preservação da V1
+  e rollback. Todo o SQL foi ensaiado num PostgreSQL descartável no molde do
+  Supabase.
+- Prova SQL do CI: aplica as migrations sob privilégios padrão de pior caso,
+  confere `security_barrier` e a ACL, e prova que um papel inesperado aborta a
+  migration. O teste da raiz impede que o apêndice do procedimento divirja dos
+  arquivos das migrations.
+
 ## 2026-11-30 — Fontes comerciais V2 e atividade de vendedores (PR #588)
 
 ### Adicionado

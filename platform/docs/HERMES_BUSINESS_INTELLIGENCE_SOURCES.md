@@ -263,6 +263,11 @@ Esta frente adiciona migrations versionadas, sem substituir a fonte antiga:
 - As migrations concedem somente `SELECT` ao papel `hermes_history_reader`, revogam acesso das roles `anon`/ `authenticated` e não concedem acesso às tabelas brutas. O papel existente não tem seus atributos alterados; a migration falha fechado se ele tiver atributos inesperados.
 - `cancelado` só é cancelado para `true`, `1`, `sim` ou `s`; valores nulos, vazios e desconhecidos contam como não cancelados. Datas impossíveis, anteriores a 2000 ou futuras não entram na view. Registros com `valor_pago` inválido permanecem nas contagens e não entram na soma.
 - O rollback é manual, versionado e limitado às views novas.
+- **Aplicação em produção:** só pelo procedimento
+  `HERMES_BI_V2_PRODUCTION_APPLICATION.md`, com as flags V2 e de vendedores
+  desligadas até uma aprovação específica. As views novas usam
+  `security_barrier`, como a V1, revogam também o `service_role` e conferem a
+  própria ACL antes do `COMMIT`.
 
 A validação desta PR aplicou as migrations no PostgreSQL descartável do CI e em uma branch Supabase isolada, somente com dados sintéticos e papel de migração não superusuário. A branch de validação foi removida após os testes. As verificações no projeto produtivo foram somente leitura; nenhuma migration, alteração de dados, VPS, Linx, crediário ou view pública foi aplicada nesta frente. Evidências e limitações estão na descrição da PR #588.
 
