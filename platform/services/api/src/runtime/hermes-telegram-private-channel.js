@@ -345,6 +345,8 @@ async function processUpdate({update,ownerId=null,memberIds=[],pairing=null,cloc
  readFinops=async()=>null,readAutocurated=async()=>null,readGovernedFallback=async()=>null,
  readBrain=async()=>{throw Error('brain_machine_reader_not_activated')},
  historyCoverage=null,
+ // The history source configuration the runner started with (V1 when unset).
+ historySources=null,
  // Credit and seller views stay off until a reviewed view is configured.
  creditSources=null,sellerSource=null,
  readCredit=async()=>{throw Error('credit_source_awaiting_audit')},
@@ -586,7 +588,7 @@ async function processUpdate({update,ownerId=null,memberIds=[],pairing=null,cloc
    if(data?.denied_status==='history_budget_exhausted'){
     response='Limite diário de consultas históricas atingido. Não consultei dados novos nem estimei taxas.';
    }else{
-    response=analyst.reply(data,cancelPlan,historyCoverage||undefined);
+    response=analyst.reply(data,cancelPlan,historyCoverage||undefined,historySources||undefined);
     if(data.cached===true){
      cache='hit';
      response+='\n\n⏱️ Consulta validada reutilizada do cache, com data da fonte acima.';
@@ -665,7 +667,7 @@ async function processUpdate({update,ownerId=null,memberIds=[],pairing=null,cloc
    if(data?.denied_status==='history_budget_exhausted'){
     response='Limite diário de análises históricas alcançado; nenhum dado novo consultado.';
    }else{
-    response=analyst.reply(data,plan,historyCoverage||undefined);
+    response=analyst.reply(data,plan,historyCoverage||undefined,historySources||undefined);
     if(data.cached===true){cache='hit';response+='\n\n⏱️ Resposta reutilizada de cache validado ('+new Date(data.at).toLocaleString('pt-BR',{timeZone:'America/Recife'})+').';}
     await writeAnalystContext({tenant_id:'grupo_erick',template:plan.template,metric:plan.metric,period:plan.period,other_period:plan.other_period,store:plan.store},msg.userId);
    }

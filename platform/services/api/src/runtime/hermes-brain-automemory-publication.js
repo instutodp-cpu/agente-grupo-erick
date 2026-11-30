@@ -4,6 +4,7 @@
 // authenticated Supabase session, not Telegram IDs, prompts or LLM outputs.
 const crypto=require('node:crypto');
 const curator=require('./hermes-automemory-curator');
+const analyst=require('./hermes-analyst-templates');
 const {withAuthenticatedTransaction}=require('./hermes-brain-authenticated-transaction');
 const ID=/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 const DIGEST=/^sha256:[a-f0-9]{64}$/;
@@ -14,15 +15,23 @@ function sourceFor(m){
  if(m.kind==='confirmed_decision'&&/^owner_confirmed_telegram:[a-f0-9]{12}$/.test(m.source))
   return 'telegram_owner_confirmed';
  if(m.kind==='verified_aggregate'&&
-  ['hermes_history.monthly_commercial_2025_2026_v1',
-   'hermes_history.monthly_product_activity_v1'].includes(m.source))
+  [...analyst.COMMERCIAL_SOURCES,analyst.PRODUCT_SOURCE].includes(m.source))
   return 'supabase_history';
  throw Error('brain_source_not_authorized');
 }
 function deny(reason){return {status:'blocked',reason,count:0,rows:[]};}
-function prepare({store,principal,membership,verifiedSources,now=Date.now()}={}){
+// Only memory usable under the current coverage and sources is published
+// (never a legacy aggregate or one from a source rolled back).
+// Every unexpired item must still have an authorized provenance (a tampered
+// source fails the whole publication); then only usable items are published.
+function publishable(store,now,coverage,sources){
+ const unexpired=curator.check(store,now).items.filter(x=>Date.parse(x.expires_at)>now);
+ for(const m of unexpired)sourceFor(m);
+ return unexpired.filter(m=>curator.usable(m,now,{coverage,sources}));
+}
+function prepare({store,principal,membership,verifiedSources,now=Date.now(),coverage,sources}={}){
  if(!Number.isSafeInteger(now))throw Error('brain_time_invalid');
- const items=curator.check(store,now).items.filter(x=>Date.parse(x.expires_at)>now);
+ const items=publishable(store,now,coverage,sources);
  if(!items.length)return deny('no_active_memories');
  // Unlike telegram_owner_id, principal.user_id must come from a trusted
  // Supabase auth.getUser()/RLS session and match this exact membership.
@@ -75,7 +84,7 @@ const SOURCES_SQL="SELECT tenant_id,source_id::text AS source_id,provider,refere
 const PRIVILEGE_SQL="SELECT (SELECT bool_and(has_column_privilege(current_user,'hermes_brain.memory_items',col,'INSERT')) FROM unnest(ARRAY['tenant_id','source_id','source_item_digest','source_version','owner_user_id','domain','classification','visibility','company_id','store_id','title','content','expires_at','status']) AS c(col)) AND NOT has_column_privilege(current_user,'hermes_brain.memory_items','memory_id','INSERT') AS allowed";
 const INSERT_SQL="INSERT INTO hermes_brain.memory_items (tenant_id,source_id,source_item_digest,source_version,owner_user_id,domain,classification,visibility,company_id,store_id,title,content,expires_at,status) SELECT $1,$2::uuid,$3,$4,$5::uuid,$6,$7,$8,$9,$10,$11,$12,$13::timestamptz,'approved' FROM hermes_brain.sources s WHERE s.tenant_id=$1 AND s.source_id=$2::uuid AND s.status='verified' AND s.reference_digest=$14 AND $13::timestamptz>now() ON CONFLICT (tenant_id,source_id,source_item_digest,source_version) DO NOTHING RETURNING memory_id";
 
-async function publish({pool,user_id,store,now=Date.now()}={}){
+async function publish({pool,user_id,store,now=Date.now(),coverage,sources}={}){
  if(!ID.test(user_id||'')||!Number.isSafeInteger(now))
   throw Error('brain_publish_request_denied');
  curator.check(store,now);
@@ -85,23 +94,23 @@ async function publish({pool,user_id,store,now=Date.now()}={}){
    return deny('authenticated_membership_required');
   const principal={tenant_id:TENANT,user_id,authenticated:true};
   const membership=memberships.rows[0];
-  const initial=prepare({store,principal,membership,verifiedSources:[],now});
+  const initial=prepare({store,principal,membership,verifiedSources:[],now,coverage,sources});
   if(initial.status==='blocked'&&initial.reason!=='source_verification_required')
    return initial;
-  const items=curator.check(store,now).items.filter(x=>Date.parse(x.expires_at)>now);
+  const items=publishable(store,now,coverage,sources);
   const digests=[...new Set(items.map(x=>sha(TENANT+':source:'+x.source)))];
-  const sources=await client.query(SOURCES_SQL,[TENANT,digests]);
-  if(!Array.isArray(sources?.rows)||sources.rows.length>40)
+  const catalog=await client.query(SOURCES_SQL,[TENANT,digests]);
+  if(!Array.isArray(catalog?.rows)||catalog.rows.length>40)
    throw Error('brain_source_catalog_invalid');
   const prepared=prepare({store,principal,membership,
-   verifiedSources:sources.rows,now});
+   verifiedSources:catalog.rows,now,coverage,sources});
   if(prepared.status!=='prepared_uncommitted')return prepared;
   const grant=await client.query(PRIVILEGE_SQL);
   if(grant?.rows?.length!==1||grant.rows[0].allowed!==true)
    return deny('memory_write_role_denied');
   let inserted=0,duplicates=0;
   for(const r of prepared.rows){
-   const source=sources.rows.find(x=>x.source_id===r.source_id);
+   const source=catalog.rows.find(x=>x.source_id===r.source_id);
    if(!source)throw Error('brain_source_identity_lost');
    const values=[r.tenant_id,r.source_id,r.source_item_digest,
     r.source_version,r.owner_user_id,r.domain,r.classification,

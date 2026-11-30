@@ -86,7 +86,10 @@ ORDER BY 1, 3, 2 LIMIT 5000
 
 Isso vira **trechos contínuos** (ex.: `abril/2011` e `julho/2019 a
 junho/2026`), para o grupo e para cada loja, guardados em
-`history-coverage.json` com a hora da leitura. Se a leitura falhar, vale a
+`history-coverage.json` com a hora da leitura e a identidade das fontes e de
+seus cortes (`CUT_STARTS`). Trocar V1/V2 ou voltar à V1 invalida o cache de
+outra configuração e força nova leitura; snapshots antigos sem identidade
+também são descartados. Se a leitura falhar, só vale a cobertura da mesma configuração,
 guardada por até 7 dias; depois, a cobertura **verificada antes da semana 4**
 (vendas 2025-01 a 2026-06, até 08/06/2026; produtos 2026). Período fora dela é
 recusado sem consulta.
@@ -144,7 +147,7 @@ consulta e sem número.
 | "qual a inadimplência?", "carteira vencida da loja X", "faixas de atraso" | `portfolio` | posição da carteira | `HERMES_HISTORY_RECEIVABLES_POSITION_VIEW` |
 | "concentração da inadimplência por loja" | `stores` | posição da carteira | idem |
 | "recuperação de crédito em maio de 2026" | `recovery` | recuperação | `HERMES_HISTORY_RECEIVABLES_RECOVERY_VIEW` |
-| "melhores vendedores de maio de 2026", "por ticket médio" | `sellers` | vendas por vendedor | `HERMES_HISTORY_SELLER_VIEW` |
+| "melhores vendedores de maio de 2026", "por ticket médio" | `sellers` | vendas por vendedor | `HERMES_HISTORY_SELLER_ENABLED=true` + `HERMES_HISTORY_SELLER_VIEW` |
 
 O valor da variável precisa ser `hermes_history.<nome>`; outro formato
 (inclusive `public.vw_*` e `softcom_import.*`) impede o bot de iniciar. As
@@ -230,7 +233,9 @@ mapeamento revisado do layout.
    atual (igual à verificada) e inadimplência/vendedores ficam desligados.
 3. Depois das views criadas e versionadas: acrescentar ao `docker run` as
    variáveis da seção 3 com os nomes confirmados, reiniciar e validar com uma
-   pergunta de cada tipo. Rollback: remover a variável.
+   pergunta de cada tipo. Rollback: remover `HERMES_HISTORY_COMMERCIAL_VIEW`,
+   `HERMES_HISTORY_COMMERCIAL_CUT_START`, `HERMES_HISTORY_SELLER_ENABLED` e
+   `HERMES_HISTORY_SELLER_VIEW`, reiniciar o Hermes e só depois remover as views novas.
 4. O `audit.jsonl` registra `history_coverage` (primeiro e último mês e número
    de trechos, nunca valores) uma vez por dia.
 
@@ -245,3 +250,61 @@ mapeamento revisado do layout.
       auditoria; um membro recebe "visíveis somente ao dono".
 - [ ] Com as views, recuperação num mês sem recebimentos diz "sem cobertura",
       nunca R$ 0,00; a carteira mostra a data da posição e "não saldo atual".
+
+
+## 8. PR de views agregadas V2 (revisável, sem aplicação automática)
+
+Esta frente adiciona migrations versionadas, sem substituir a fonte antiga:
+
+- `hermes_history.monthly_commercial_v2`: agregação mensal por código original de loja, com as seis lojas allowlisted, datas reais válidas, `registered`, `cancelled`, `noncancelled`, soma de `valor_pago` somente nos registros não cancelados e `last_day`.
+- `hermes_history.monthly_seller_activity_v1`: agregação mensal por loja e código numérico de vendedor. O label é literalmente `Código <código>`; nenhuma identidade ou nome é inventado e códigos não são unidos entre lojas.
+- A view comercial V1 permanece intacta para rollback. A troca para V2 é allowlisted por `HERMES_HISTORY_COMMERCIAL_VIEW`; o cut start de V2 é nulo (o primeiro trecho histórico é tratado como parcial), e qualquer override incompatível falha fechado.
+- O ranking de vendedores exige simultaneamente `HERMES_HISTORY_SELLER_ENABLED=true` e `HERMES_HISTORY_SELLER_VIEW=hermes_history.monthly_seller_activity_v1`. Sem ambos, a feature permanece desligada.
+- As migrations concedem somente `SELECT` ao papel `hermes_history_reader`, revogam acesso das roles `anon`/ `authenticated` e não concedem acesso às tabelas brutas. O papel existente não tem seus atributos alterados; a migration falha fechado se ele tiver atributos inesperados.
+- `cancelado` só é cancelado para `true`, `1`, `sim` ou `s`; valores nulos, vazios e desconhecidos contam como não cancelados. Datas impossíveis, anteriores a 2000 ou futuras não entram na view. Registros com `valor_pago` inválido permanecem nas contagens e não entram na soma.
+- O rollback é manual, versionado e limitado às views novas.
+
+A validação desta PR aplicou as migrations no PostgreSQL descartável do CI e em uma branch Supabase isolada, somente com dados sintéticos e papel de migração não superusuário. A branch de validação foi removida após os testes. As verificações no projeto produtivo foram somente leitura; nenhuma migration, alteração de dados, VPS, Linx, crediário ou view pública foi aplicada nesta frente. Evidências e limitações estão na descrição da PR #588.
+
+O cache de cobertura usa um envelope versionado com a configuração allowlisted das fontes e seus cortes. Os testes cobrem ativação V1 → V2, rollback V2 → V1, reinício com a mesma fonte, falha de atualização, leitura desligada e descarte de caches antigos/incompatíveis. Na ausência de uma leitura compatível, permanece somente a cobertura conservadora de base; o histórico ampliado não é liberado pelo cache de outra fonte.
+
+### Memória e automemória presas à configuração vigente
+
+O runner lê as flags de fonte **uma vez**, no ponto de entrada
+(`historySourcesFromEnv`), e entrega a mesma configuração validada
+(`checkSources`) a respostas, caches, cobertura e memórias. Nenhum módulo do
+runtime lê `process.env`; sem configuração explícita vale a V1.
+
+- **Metadados estruturados.** Cada evidência guarda modelo, métrica, período,
+  período comparado, loja, fonte e, numa comparação entre anos, os meses
+  comparados. A automemória consolida esses mesmos metadados (`aggregate`) ao
+  lado do texto.
+- **Validação em todo consumidor.** Uma memória só é oferecida se a cobertura
+  e as fontes vigentes a aceitam exatamente como aceitariam a mesma pergunta
+  agora. Isso inclui a fonte (V1 ou V2), os períodos (os da loja, quando a
+  pergunta é por loja) e os mesmos meses comparados. Vale para:
+  - o contexto do agente;
+  - o comando `/memorias` (render);
+  - o fallback do Codex;
+  - a preparação da publicação no Brain.
+
+  O agente também recusa memória de outra fonte.
+- **Rollback V2 → V1 no mesmo dia, falha de curadoria ou reinício:** a
+  automemória já consolidada continua no disco, mas os itens da V2 deixam de
+  ser oferecidos na hora; voltam se a V2 for religada e somem na próxima
+  curadoria.
+- **Legado:** memória sem metadados (gravada antes desta mudança) continua
+  legível, sem derrubar a leitura, mas nunca é oferecida (falha fechada).
+  Decisões confirmadas pelo dono continuam valendo. Item malformado ou de fonte
+  não autorizada continua derrubando a leitura; na publicação, uma
+  proveniência adulterada bloqueia a publicação inteira.
+- **Curadoria diária e cursor do dia (`auto-memory-day.json`):** a leitura do
+  cursor fica dentro do mesmo tratamento de falha da curadoria. Cursor ilegível
+  ou curadoria com falha:
+  - mantém a memória anterior (revalidada a cada leitura);
+  - grava `status: failed` no cursor;
+  - registra `auto_memory_daily` com o código uma vez;
+  - tenta de novo no dia seguinte;
+  - **não interrompe o loop do Telegram**.
+- Comparações entre anos guardam os meses realmente comparados (ex.: "agosto
+  a dezembro de cada ano"), nunca uma janela fixa.

@@ -207,6 +207,12 @@ function hermesClient(machineToken,fetchImpl=globalThis.fetch){
   return smallJSON(r,16384);
  };
 }
+// The only place the history source flags are read: once, from the
+// environment the entry point hands. No runtime module reads process.env;
+// the same configuration is then handed to every answer, cache and memory.
+function historySourcesFromEnv(environment){
+ return analyst.sourceConfigFromEnv(environment);
+}
 function createLiveQuery(environment,driverLoader=()=>require('pg')){
  if(environment.HERMES_HISTORY_LIVE_ENABLED!=='true')
   return async()=>{throw Error('history_live_disabled')};
@@ -221,6 +227,7 @@ function createLiveQuery(environment,driverLoader=()=>require('pg')){
  // Credit and seller views: allow-listed names from configuration, or off.
  const creditSources=receivables.sourcesFromEnv(environment);
  const sellerSource=sellerTemplates.sourceFromEnv(environment);
+ const historySources=historySourcesFromEnv(environment);
  const password=readSecret(environment.HERMES_HISTORY_PASSWORD_FILE);
  const ca=readSecret(environment.HERMES_HISTORY_CA_FILE);
  if(!ca.startsWith('-----BEGIN CERTIFICATE-----')||
@@ -242,8 +249,8 @@ function createLiveQuery(environment,driverLoader=()=>require('pg')){
   try{
    await client.connect();
    return params?.shape==='analyst'?
-    await analyst.execute(client,params.plan,undefined,params.coverage||undefined):
-    params?.shape==='coverage'?await analyst.readCoverage(client):
+    await analyst.execute(client,params.plan,undefined,params.coverage||undefined,historySources):
+    params?.shape==='coverage'?await analyst.readCoverage(client,undefined,historySources):
     params?.shape==='credit'?await receivables.execute(client,params.plan,
      {sources:creditSources,coverage:params.coverage||undefined}):
     params?.shape==='sellers'?await sellerTemplates.execute(client,params.plan,
@@ -268,28 +275,33 @@ function claimHistoryQuery(stateDir,now,limit){
 // source by the main loop, never inside a message: one bounded metadata query
 // per day after a success, a retry after 6 h on failure, outside the
 // question quota. It is kept in history-coverage.json; a stored reading up to
-// 7 days old survives a failed refresh, then the last verified coverage
-// applies, so periods beyond what was verified stay refused (fail closed).
+// 7 days old survives a failed refresh only for the same source/cut contract.
+// Legacy or mismatched snapshots are ignored, including on rollback. Then
+// the conservative baseline applies; unverified historical periods stay refused.
 const COVERAGE_REFRESH_MS=24*3600000,COVERAGE_RETRY_MS=6*3600000,COVERAGE_MAX_AGE_MS=7*24*3600000;
-function storedCoverage(stateDir,now){
+function storedCoverage(stateDir,now,sourceConfig){
+ analyst.checkSources(sourceConfig);
  try{
   const saved=loadState(stateDir,'history-coverage.json');
-  const c=saved?coverageModel.validate(saved,now):null;
+  if(saved?.version!==1||saved.source_key!==JSON.stringify(sourceConfig))return null;
+  const c=coverageModel.validate(saved.coverage,now);
   const age=c?now-Date.parse(c.read_at):Infinity;
   return c&&age>=0&&age<COVERAGE_MAX_AGE_MS?{coverage:c,age}:null;
  }catch{return null;}
 }
-function createCoverageKeeper({stateDir,readLive,liveEnabled,clock}){
+function createCoverageKeeper({stateDir,readLive,liveEnabled,clock,environment}){
+ const sourceConfig=historySourcesFromEnv(environment);
+ const sourceKey=JSON.stringify(sourceConfig);
  let nextAttempt=0;
  return {async current(){
   const now=clock();
-  const stored=storedCoverage(stateDir,now);
+  const stored=storedCoverage(stateDir,now,sourceConfig);
   if(stored&&stored.age<COVERAGE_REFRESH_MS)return stored.coverage;
   if(liveEnabled&&now>=nextAttempt){
    nextAttempt=now+COVERAGE_RETRY_MS;
    try{
     const fresh=coverageModel.validate(await readLive({shape:'coverage',tenant_id:'grupo_erick'}),now);
-    saveState(stateDir,'history-coverage.json',fresh);
+    saveState(stateDir,'history-coverage.json',{version:1,source_key:sourceKey,coverage:fresh});
     // Months only (first, last, number of runs: gaps), never values.
     audit(stateDir,{at:new Date(now).toISOString(),event:'history_coverage',
      first_month:fresh.commercial.runs[0].first,last_month:fresh.commercial.runs.at(-1).last,
@@ -308,7 +320,7 @@ function createCoverageKeeper({stateDir,readLive,liveEnabled,clock}){
 // never sends twice; anything but "sent" for today is what the watchdog
 // reports. Same quotas as interactive use; no LLM call.
 async function runMorningBrief({stateDir,api,query,readLive,liveEnabled,clock,cfg,limits,
- coverage=coverageModel.BASELINE}){
+ coverage=coverageModel.BASELINE,sources=analyst.DEFAULT_SOURCES}){
  const now=clock();
  const state=loadState(stateDir,'morning-brief.json');
  const check=morningBrief.due({now,cfg,state});
@@ -328,7 +340,7 @@ async function runMorningBrief({stateDir,api,query,readLive,liveEnabled,clock,cf
    const plan=morningBrief.freshnessPlan(now,p=>analyst.isPeriod(p,coverage));
    if(plan&&claimHistoryQuery(stateDir,now,limits.history_queries)){
     const data=await readLive({shape:'analyst',tenant_id:'grupo_erick',plan,coverage});
-    analyst.reply(data,plan,coverage); // same validation as an interactive answer
+    analyst.reply(data,plan,coverage,sources); // same validation as an interactive answer
     const fresh=morningBrief.freshness.describe(
      morningBrief.freshness.latestDay(data.rows.map(r=>r.source_last_day)),now);
     if(fresh){sections.freshness=fresh;ok++;}
@@ -375,8 +387,11 @@ async function pollOnce({stateDir,api,query,clock=()=>Date.now(),
  agentModel=null,autoMemoryEnabled=false,secondaryProvider=null,
  brainLive=brainReader.createReader({HERMES_BRAIN_LIVE_ENABLED:'false'}),
  limits=DEFAULT_LIMITS,morningBriefConfig=null,historyCoverage=coverageModel.BASELINE,
- creditSources=null,sellerSource=null}){
+ historySources=analyst.DEFAULT_SOURCES,creditSources=null,sellerSource=null}){
  checkStateDirectory(stateDir);
+ // The sources the runner started with (read once from its environment):
+ // answers, caches and memories are all judged against them.
+ const sources=analyst.checkSources(historySources);
  const offsetRecord=loadState(stateDir,'offset.json');
  const offset=offsetRecord?.offset??0;
  if(!Number.isSafeInteger(offset)||offset<0)throw Error('telegram_offset_invalid');
@@ -387,21 +402,40 @@ async function pollOnce({stateDir,api,query,clock=()=>Date.now(),
  // Authenticated polling heartbeat: genuine Telegram API response, not an HTTP
  // port healthcheck inherited from the unrelated Hermes API image.
  saveState(stateDir,'heartbeat.json',{at:clock()});
+ // Periods follow what the source holds (validated by the coverage keeper).
+ const coverage=historyCoverage===coverageModel.BASELINE?historyCoverage:
+  coverageModel.validate(historyCoverage,clock());
  // Daily curation: no raw Telegram text ever enters AutoMemory.
  if(autoMemoryEnabled){
   const today=new Date(clock()).toISOString().slice(0,10);
-  const cursor=loadState(stateDir,'auto-memory-day.json');
-  if(cursor?.day!==today||cursor?.policy_version!==2){
-   const next=autoMemory.curate({
-    ownerDecisions:loadState(stateDir,'owner-decisions.json'),
-    businessEvidence:loadState(stateDir,'business-evidence-memory.json'),
-    previous:loadState(stateDir,'auto-memory.json'),now:clock(),
-    policy:{enabled:true,tenant_id:'grupo_erick',decisions:true,aggregates:true}
-   });
-   saveState(stateDir,'auto-memory.json',next);
-   saveState(stateDir,'auto-memory-day.json',{day:today,policy_version:2});
-   audit(stateDir,{event:'auto_memory_daily',at:new Date(clock()).toISOString(),
-    count:next.items.length});
+  // AutoMemory is optional: an unreadable day cursor or a failed curation
+  // keeps the previous memory (whose items are re-checked against the
+  // current coverage and sources on every read), is audited once and is
+  // retried the next day. It fails closed for memory only and never stops
+  // the Telegram loop (nor is it a Telegram error to retry).
+  try{
+   const cursor=loadState(stateDir,'auto-memory-day.json');
+   if(cursor?.day!==today||cursor?.policy_version!==2){
+    const next=autoMemory.curate({
+     ownerDecisions:loadState(stateDir,'owner-decisions.json'),
+     businessEvidence:loadState(stateDir,'business-evidence-memory.json'),
+     previous:loadState(stateDir,'auto-memory.json'),now:clock(),
+     policy:{enabled:true,tenant_id:'grupo_erick',decisions:true,aggregates:true},
+     coverage,sources
+    });
+    saveState(stateDir,'auto-memory.json',next);
+    saveState(stateDir,'auto-memory-day.json',{day:today,policy_version:2});
+    audit(stateDir,{event:'auto_memory_daily',at:new Date(clock()).toISOString(),
+     count:next.items.length});
+   }
+  }catch(error){
+   const code=error instanceof Error&&/^[a-z][a-z0-9_]{2,62}$/.test(error.message)?
+    error.message:'auto_memory_failed';
+   try{
+    saveState(stateDir,'auto-memory-day.json',{day:today,policy_version:2,status:'failed'});
+    audit(stateDir,{event:'auto_memory_daily',at:new Date(clock()).toISOString(),
+     status:'failed',code});
+   }catch{}
   }
  }
  const queryBrainLimited=async term=>{
@@ -416,9 +450,6 @@ async function pollOnce({stateDir,api,query,clock=()=>Date.now(),
   saveState(stateDir,'brain-read-budget.json',{date:today,count:used+1});
   return brainLive.query(term);
  };
- // Periods follow what the source holds (validated by the coverage keeper).
- const coverage=historyCoverage===coverageModel.BASELINE?historyCoverage:
-  coverageModel.validate(historyCoverage,clock());
  let current=offset,handled=0;
  for(const item of updates){
   if(!Number.isSafeInteger(item?.update_id)||item.update_id<current)
@@ -442,7 +473,7 @@ async function pollOnce({stateDir,api,query,clock=()=>Date.now(),
    return readLive({shape,tenant_id:'grupo_erick',plan,coverage});
   };
   const result=await processUpdate({
-   update:item,ownerId,memberIds,pairing,historyCoverage:coverage,
+   update:item,ownerId,memberIds,pairing,historyCoverage:coverage,historySources:sources,
    creditSources,sellerSource,readCredit:budgetedRead('credit'),readSellers:budgetedRead('sellers'),
    clock,query,agentDailyTurns:limits.agent_turns,
    saveMember:id=>addMember(stateDir,ownerId,id,clock),
@@ -450,7 +481,7 @@ async function pollOnce({stateDir,api,query,clock=()=>Date.now(),
    readFinops:()=>finops.validate(loadState(stateDir,'ai-finops-daily.json')),
    readBrain:queryBrainLimited,
    readAutocurated:()=>autoMemoryEnabled?
-    autoMemory.render(loadState(stateDir,'auto-memory.json'),clock()):
+    autoMemory.render(loadState(stateDir,'auto-memory.json'),clock(),{coverage,sources}):
     'Memória automática indisponível: piloto ainda não ativado.',
    readDecisions:()=>{
     const data=loadState(stateDir,'owner-decisions.json');
@@ -482,7 +513,7 @@ async function pollOnce({stateDir,api,query,clock=()=>Date.now(),
    readGovernedFallback:async (question,code)=>{
     if(!autoMemoryEnabled||!codexFallback.permitted(code))throw Error('fallback_disabled');
     return codexFallback.compose({
-     store:loadState(stateDir,'auto-memory.json'),question,code,now:clock()});
+     store:loadState(stateDir,'auto-memory.json'),question,code,now:clock(),coverage,sources});
    },
    readAgent:async(goal,options)=>{
     // Fail closed: anything but an explicit owner request runs without owner memory.
@@ -552,7 +583,7 @@ async function pollOnce({stateDir,api,query,clock=()=>Date.now(),
      return callProvider('openrouter_auto',()=>secondary.chat(...args));
     }};
     return governed.runTurn({
-     goal,model:meteredModel,clock,coverage,
+     goal,model:meteredModel,clock,coverage,historySources:sources,
      readCachedAnswer:key=>answerCache.lookup(
       loadState(stateDir,'agent-answer-cache.json'),key,clock()),
      writeCachedAnswer:(key,answer)=>{
@@ -561,11 +592,11 @@ async function pollOnce({stateDir,api,query,clock=()=>Date.now(),
       saveState(stateDir,'agent-answer-cache.json',next);
      },
      readBusinessContext:question=>businessMemory.context(
-      loadState(stateDir,'business-evidence-memory.json'),question,clock(),coverage),
+      loadState(stateDir,'business-evidence-memory.json'),question,clock(),coverage,sources),
      readDecisionContext:question=>ownerAudience?ownerDecisions.context(
       loadState(stateDir,'owner-decisions.json'),question,clock()):'[]',
      readAutoMemoryContext:question=>ownerAudience&&autoMemoryEnabled?
-      autoMemory.context(loadState(stateDir,'auto-memory.json'),question,clock()):'[]',
+      autoMemory.context(loadState(stateDir,'auto-memory.json'),question,clock(),{coverage,sources}):'[]',
      readCentralBrainContext:async question=>{
       if(!ownerAudience)return []; // owner_only (personal) brain items never reach members
       if(!brainLive.enabled)return []; // legacy non-brain staging pilot remains operable
@@ -599,7 +630,7 @@ async function pollOnce({stateDir,api,query,clock=()=>Date.now(),
       // Telegram message bodies, model recommendations or personal data.
       try{
        const existing=loadState(stateDir,'business-evidence-memory.json');
-       const updated=businessMemory.observe(existing,data,plan,clock(),coverage);
+       const updated=businessMemory.observe(existing,data,plan,clock(),coverage,sources);
        saveState(stateDir,'business-evidence-memory.json',updated);
       }catch{} // optional memory; valid SQL result remains authoritative
       return data;
@@ -623,7 +654,7 @@ async function pollOnce({stateDir,api,query,clock=()=>Date.now(),
     if(hit&&Number.isSafeInteger(hit.at)&&clock()-hit.at>=0&&clock()-hit.at<=6*3600000){
      // A cached entry from an older contract is ignored, never trusted.
      let valid=true;
-     try{analyst.reply(hit.data,plan,coverage);}catch{valid=false;}
+     try{analyst.reply(hit.data,plan,coverage,sources);}catch{valid=false;}
      if(valid)return {...hit.data,cached:true};
     }
     const data=await (async()=>{
@@ -637,7 +668,7 @@ async function pollOnce({stateDir,api,query,clock=()=>Date.now(),
      return readLive({shape:'analyst',tenant_id:'grupo_erick',plan,coverage});
     })();
     if(data.denied_status)return data;
-    analyst.reply(data,plan,coverage);
+    analyst.reply(data,plan,coverage,sources);
     const entries=(saved?.entries||[]).filter(x=>x.key!==hash&&Number.isSafeInteger(x.at)&&clock()-x.at<=6*3600000).slice(-19);
     entries.push({key:hash,at:clock(),data});
     while(entries.length>1&&Buffer.byteLength(JSON.stringify({entries}),'utf8')>15000)
@@ -705,7 +736,7 @@ async function pollOnce({stateDir,api,query,clock=()=>Date.now(),
  if(morningBriefConfig?.enabled){
   try{
    await runMorningBrief({stateDir,api,query,readLive,liveEnabled,clock,
-    cfg:morningBriefConfig,limits,coverage});
+    cfg:morningBriefConfig,limits,coverage,sources});
   }catch{
    // Never let the brief stop polling; record the failure for the watchdog.
    // A send cut short stays "unknown": it is reported, never retried.
@@ -802,7 +833,8 @@ async function runForever({environment=process.env,fetchImpl=globalThis.fetch,
  audit(dir,{at:new Date(clock()).toISOString(),event:'gateway_started',
   stage:'staging',writes_enabled:false});
  const liveEnabled=environment.HERMES_HISTORY_LIVE_ENABLED==='true';
- const coverageKeeper=createCoverageKeeper({stateDir:dir,readLive,liveEnabled,clock});
+ const historySources=historySourcesFromEnv(environment);
+ const coverageKeeper=createCoverageKeeper({stateDir:dir,readLive,liveEnabled,clock,environment});
  // Same allow-listed configuration the live query uses; off when unset.
  const creditSources=receivables.sourcesFromEnv(environment);
  const sellerSource=sellerTemplates.sourceFromEnv(environment);
@@ -810,7 +842,7 @@ async function runForever({environment=process.env,fetchImpl=globalThis.fetch,
   poll:async()=>pollOnce({stateDir:dir,api,query,clock,readLive,agentModel,secondaryProvider,
    liveEnabled,brainLive,
    autoMemoryEnabled:environment.HERMES_AUTOMEMORY_ENABLED==='true',limits,
-   morningBriefConfig:briefConfig,historyCoverage:await coverageKeeper.current(),
+   morningBriefConfig:briefConfig,historyCoverage:await coverageKeeper.current(),historySources,
    creditSources:creditSources.position||creditSources.recovery?creditSources:null,sellerSource}),
   onRecovery:({code,consecutive_failures,delay_ms})=>audit(dir,{
    at:new Date(clock()).toISOString(),event:'telegram_poll_retry',
@@ -822,6 +854,6 @@ if(require.main===module){
  runForever().catch(()=>{console.error('hermes_telegram_channel_stopped_fail_closed');
   process.exitCode=1;});
 }
-module.exports={LIMIT_SPECS,dailyLimits,runMorningBrief,claimHistoryQuery,createCoverageKeeper,storedCoverage,loadMembers,addMember,dropMember,analystContextFile,checkStateDirectory,readSecret,loadState,saveState,audit,
+module.exports={LIMIT_SPECS,dailyLimits,runMorningBrief,claimHistoryQuery,historySourcesFromEnv,createCoverageKeeper,storedCoverage,loadMembers,addMember,dropMember,analystContextFile,checkStateDirectory,readSecret,loadState,saveState,audit,
  smallJSON,telegramClient,hermesClient,createLiveQuery,pollOnce,runForever,
  isRecoverableTelegramError,resilientTelegramPolling};

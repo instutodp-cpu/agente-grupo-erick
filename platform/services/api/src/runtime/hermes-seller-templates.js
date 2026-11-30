@@ -13,6 +13,7 @@ const coverageModel=require('./hermes-history-coverage');
 const freshness=require('./hermes-data-freshness');
 const TENANT=analyst.TENANT;
 const RELATION=/^hermes_history\.[a-z][a-z0-9_]{2,62}$/;
+const SELLER_SOURCE='hermes_history.monthly_seller_activity_v1';
 const LIMIT=10;
 // A ticket ranking ignores sellers with too few sales to mean anything.
 const TICKET_MIN_SALES=10;
@@ -23,10 +24,18 @@ const CONTRACT=Object.freeze({grain:'month × raw_store × seller_code',
   registered:'bigint',cancelled:'bigint',noncancelled:'bigint',
   valor_pago_noncancelled_sum:'numeric(18,2)',last_day:'text YYYY-MM-DD'})});
 const METRICS=['records','money','ticket'];
-function sourceFromEnv(env=process.env){
+// The caller hands the environment it read once; no process.env default.
+function sourceFromEnv(env){
+ if(!env||typeof env!=='object')throw Error('seller_source_config_invalid');
+ // Validate a supplied relation even while the feature is disabled: a public
+ // or raw relation must never become an accepted Hermes source by omission.
  const v=env.HERMES_HISTORY_SELLER_VIEW;
- if(v===undefined||v==='')return null;
- if(!RELATION.test(v))throw Error('seller_source_config_invalid');
+ if(v!==undefined&&v!==''&&(v!==SELLER_SOURCE||!RELATION.test(v)))
+  throw Error('seller_source_config_invalid');
+ // Seller rankings require an explicit opt-in in addition to the reviewed
+ // relation name. A relation alone never activates employee analytics.
+ if(env.HERMES_HISTORY_SELLER_ENABLED!=='true')return null;
+ if(v===undefined||v==='')throw Error('seller_source_config_invalid');
  return v;
 }
 function planQuestion(text,coverage=coverageModel.BASELINE){
@@ -56,10 +65,10 @@ const ORDER=Object.freeze({records:'SUM(noncancelled) DESC',money:'SUM(valor_pag
 function sqlFor(metric,relation){
  if(!relation||!RELATION.test(relation))throw Error('seller_source_awaiting_audit');
  if(!Object.hasOwn(ORDER,metric))throw Error('seller_plan_denied');
- return 'SELECT raw_store,seller_code,MIN(seller_label) AS seller_label,SUM(registered)::bigint AS records,'+
+ return 'WITH source_rows AS MATERIALIZED (SELECT * FROM '+relation+') SELECT raw_store,seller_code,MIN(seller_label) AS seller_label,SUM(registered)::bigint AS records,'+
   'SUM(cancelled)::bigint AS cancelled,SUM(noncancelled)::bigint AS noncancelled,'+
   'SUM(valor_pago_noncancelled_sum)::numeric(18,2) AS amount,MAX(last_day) AS last_day,'+
-  '(SELECT MAX(last_day) FROM '+relation+') AS source_last_day FROM '+relation+
+  '(SELECT MAX(last_day) FROM source_rows) AS source_last_day FROM source_rows'+
   ' WHERE (month=$1::text OR (length($1::text)=4 AND LEFT(month,4)=$1::text)) AND ($2::text IS NULL OR raw_store=$2::text)'+
   ' GROUP BY raw_store,seller_code'+(metric==='ticket'?' HAVING SUM(noncancelled)>='+TICKET_MIN_SALES:'')+
   ' ORDER BY '+ORDER[metric]+',raw_store ASC,seller_code ASC LIMIT '+LIMIT;
@@ -122,5 +131,5 @@ function reply(data,requested,{relation,coverage}={}){
   'Somente leitura. Dados de vendedores visíveis só ao dono.');
  return lines.join('\n');
 }
-module.exports={TENANT,CONTRACT,RELATION,LIMIT,TICKET_MIN_SALES,sourceFromEnv,planQuestion,validateShape,
+module.exports={TENANT,CONTRACT,RELATION,SELLER_SOURCE,LIMIT,TICKET_MIN_SALES,sourceFromEnv,planQuestion,validateShape,
  validate,sqlFor,execute,reply};

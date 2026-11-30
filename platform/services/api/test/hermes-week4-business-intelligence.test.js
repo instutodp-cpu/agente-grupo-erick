@@ -234,7 +234,7 @@ test('ticket médio = valor_pago importado ÷ registros não cancelados, with it
 test('the coverage keeper reads once a day, keeps a stored reading, then falls back to the baseline',async()=>{
  const state=dir();
  let clock=NOW,reads=0,fail=false;
- const keeper=runner.createCoverageKeeper({stateDir:state,liveEnabled:true,clock:()=>clock,
+ const keeper=runner.createCoverageKeeper({stateDir:state,liveEnabled:true,clock:()=>clock,environment:{},
   readLive:async q=>{reads++;assert.equal(q.shape,'coverage');if(fail)throw Error('db_down');
    return coverage.fromRows(realRows(),clock);}});
  try{
@@ -253,11 +253,79 @@ test('the coverage keeper reads once a day, keeps a stored reading, then falls b
   const audit=fs.readFileSync(path.join(state,'audit.jsonl'),'utf8');
   assert.match(audit,/"event":"history_coverage","first_month":"2011-04","last_month":"2026-06","runs":2/);
   assert.match(audit,/"event":"history_coverage","status":"failed"/);
-  const off=runner.createCoverageKeeper({stateDir:dir(),liveEnabled:false,clock:()=>NOW,
+  const off=runner.createCoverageKeeper({stateDir:dir(),liveEnabled:false,clock:()=>NOW,environment:{},
    readLive:async()=>{throw Error('MUST_NOT_READ')}});
   assert.equal(await off.current(),coverage.BASELINE);
  }finally{fs.rmSync(state,{recursive:true,force:true})}
 });
+
+test('coverage snapshots are bound to the source and cut contract across activation and rollback',async()=>{
+ const state=dir(),v1={},v2={HERMES_HISTORY_COMMERCIAL_VIEW:analyst.COMMERCIAL_V2_SOURCE};
+ let reads=0;
+ const make=(environment)=>runner.createCoverageKeeper({stateDir:state,liveEnabled:true,clock:()=>NOW,environment,
+  readLive:async()=>{
+   reads++;
+   const config=analyst.sourceConfigFromEnv(environment);
+   const rows=realRows().filter(r=>r.scope!=='commercial'||config.commercial===analyst.COMMERCIAL_V2_SOURCE||r.month>='2025-01');
+   return coverage.fromRows(rows,NOW,{cutStarts:config.cutStarts});
+  }});
+ try{
+  const first=await make(v1).current();
+  assert.equal(first.commercial.runs[0].first,'2025-01');
+  await make(v1).current();assert.equal(reads,1); // matching restart reuses the snapshot
+  const expanded=await make(v2).current();
+  assert.equal(reads,2);assert.equal(expanded.commercial.runs[0].first,'2011-04');
+  await make(v2).current();assert.equal(reads,2);
+  const rolledBack=await make(v1).current();
+  assert.equal(reads,3);assert.equal(rolledBack.commercial.runs[0].first,'2025-01');
+  assert.equal(analyst.planQuestion('quanto vendemos em março de 2020?',null,rolledBack),null);
+  const saved=runner.loadState(state,'history-coverage.json');
+  assert.equal(saved.version,1);
+  assert.equal(saved.source_key,JSON.stringify(analyst.sourceConfigFromEnv(v1)));
+  assert.deepEqual(saved.coverage,rolledBack);
+  assert.ok(fs.statSync(path.join(state,'history-coverage.json')).size<8192);
+ }finally{fs.rmSync(state,{recursive:true,force:true})}
+});
+test('source changes never reuse incompatible coverage when refresh fails or live reads are disabled',async()=>{
+ const state=dir(),v1={},v2={HERMES_HISTORY_COMMERCIAL_VIEW:analyst.COMMERCIAL_V2_SOURCE};
+ try{
+  for(const [oldEnv,newEnv] of [[v1,v2],[v2,v1]]){
+   for(const liveEnabled of [false,true]){
+    runner.saveState(state,'history-coverage.json',{version:1,
+     source_key:JSON.stringify(analyst.sourceConfigFromEnv(oldEnv)),coverage:real});
+    let reads=0;
+    const keeper=runner.createCoverageKeeper({stateDir:state,liveEnabled,clock:()=>NOW,environment:newEnv,
+     readLive:async()=>{reads++;throw Error('db_down')}});
+    assert.equal(await keeper.current(),coverage.BASELINE);
+    assert.equal(await keeper.current(),coverage.BASELINE);
+    assert.equal(reads,liveEnabled?1:0);
+   }
+  }
+ }finally{fs.rmSync(state,{recursive:true,force:true})}
+});
+test('legacy, unknown-version and cut-mismatched coverage snapshots are discarded',async()=>{
+ const state=dir(),config=analyst.sourceConfigFromEnv({});
+ try{
+  for(const saved of [real,
+   {version:2,source_key:JSON.stringify(config),coverage:real},
+   {version:1,source_key:JSON.stringify({...config,cutStarts:{...config.cutStarts,commercial:null}}),coverage:real}]){
+   runner.saveState(state,'history-coverage.json',saved);
+   assert.equal(runner.storedCoverage(state,NOW,config),null);
+   let reads=0;
+   const keeper=runner.createCoverageKeeper({stateDir:state,liveEnabled:true,clock:()=>NOW,environment:{},
+    readLive:async()=>{reads++;return real}});
+   assert.deepEqual(await keeper.current(),real);assert.equal(reads,1);
+  }
+ }finally{fs.rmSync(state,{recursive:true,force:true})}
+});
+test('coverage keeper rejects invalid source configuration before reading or accepting a snapshot',()=>{
+ for(const environment of [{HERMES_HISTORY_COMMERCIAL_VIEW:'public.unreviewed'},
+  {HERMES_HISTORY_COMMERCIAL_VIEW:analyst.COMMERCIAL_V2_SOURCE,HERMES_HISTORY_COMMERCIAL_CUT_START:'2025-01'}]){
+  assert.throws(()=>runner.createCoverageKeeper({stateDir:'unused',liveEnabled:false,clock:()=>NOW,environment,
+   readLive:async()=>{throw Error('MUST_NOT_READ')}}),/history_(commercial_source_invalid|cut_start_mismatch)/);
+ }
+});
+
 test('a question about 2020 is answered once the source coverage holds it; 2015 never is',async()=>{
  const state=dir();
  runner.saveState(state,'owner.json',{owner_id:700});
@@ -281,6 +349,242 @@ test('a question about 2020 is answered once the source coverage holds it; 2015 
   await assert.rejects(runner.pollOnce({stateDir:state,clock:()=>NOW,liveEnabled:true,query:async()=>{},
    historyCoverage:{origin:'source',read_at:new Date(NOW).toISOString(),commercial:{runs:[]}},api:async()=>[]}),/coverage_/);
  }finally{fs.rmSync(state,{recursive:true,force:true})}
+});
+// With the V2 source the agent may remember a period the baseline (and the
+// V1 source) does not hold, e.g. 2019. Every consumer of that memory
+// (evidence context, AutoMemory render/context, Codex fallback, Brain
+// publication) judges it against the coverage AND the sources the runner
+// answers with right now; nothing reads process.env (audit of PR #588).
+const memory=require('../src/runtime/hermes-business-evidence-memory');
+const curator=require('../src/runtime/hermes-automemory-curator');
+const codexFallback=require('../src/runtime/hermes-codex-fallback');
+const publication=require('../src/runtime/hermes-brain-automemory-publication');
+const V1_ENV={},V2_ENV={HERMES_HISTORY_COMMERCIAL_VIEW:'hermes_history.monthly_commercial_v2'};
+const V1=analyst.sourceConfigFromEnv(V1_ENV),V2=analyst.sourceConfigFromEnv(V2_ENV);
+const aggregates={enabled:true,tenant_id:'grupo_erick',decisions:true,aggregates:true};
+const DAY=86400000;
+const v2data=(plan,rows,extra={})=>({...evidence(plan,rows,extra),source:V2.commercial});
+// What the agent remembers while V2 is on: 2019 (only V2 holds it) and
+// maio/2026 (both hold it), each with its structured metadata.
+function rememberedWithV2(at=NOW){
+ const y2019=analyst.planQuestion('quanto vendemos em 2019?',null,real);
+ const may=analyst.planQuestion('quanto vendemos em maio de 2026?',null,real);
+ assert.equal(y2019.period,'2019');assert.equal(may.period,'2026-05');
+ let store=memory.observe(null,{...v2data(y2019,[row({last_day:'2019-12-31'})]),at:new Date(at).toISOString()},y2019,at,real,V2);
+ store=memory.observe(store,{...v2data(may,[row()]),at:new Date(at).toISOString()},may,at,real,V2);
+ return store;
+}
+const decisions=at=>({schema:1,tenant_id:'grupo_erick',scope:'enterprise',pending:null,entries:[{
+ id:'abcdef123456',area:'comercial',source:'owner_confirmed_telegram',
+ decision:'Conferir o histórico de vendas antes de comparar lojas',
+ rationale:'Cobertura das lojas ainda em validação',
+ proposed_at:new Date(at).toISOString(),confirmed_at:new Date(at).toISOString()}]});
+test('evidence keeps structured period, store, source and compared months; the current coverage and sources decide',()=>{
+ const store=rememberedWithV2();
+ const y2019=store.entries.find(e=>e.period==='2019');
+ assert.deepEqual(memory.aggregateOf(y2019),{template:'period',metric:'money',period:'2019',
+  other_period:null,store:null,window:null});
+ assert.equal(y2019.source,V2.commercial);
+ // V2 on: both usable. V1 (rollback) or only the baseline: neither (another source).
+ assert.deepEqual(memory.validStore(store,NOW,real,V2).entries.map(e=>e.period).sort(),['2019','2026-05']);
+ assert.deepEqual(memory.validStore(store,NOW,coverage.BASELINE,V1).entries,[]);
+ assert.deepEqual(memory.validStore(store,NOW,real,V1).entries,[]);
+ // V2 still on but the coverage fell back to the baseline: 2019 is not offered.
+ assert.deepEqual(memory.validStore(store,NOW,coverage.BASELINE,V2).entries.map(e=>e.period),['2026-05']);
+ assert.equal(memory.context(store,'quanto vendemos em 2019?',NOW,coverage.BASELINE,V1),'[]');
+ assert.match(memory.context(store,'quanto vendemos em 2019?',NOW,real,V2),/"period":"2019"/);
+ // A store question follows that store's own coverage (VARIEDADES opens 2021-02).
+ const variedades=analyst.planQuestion('quanto a VARIEDADES vendeu em 2022?',null,real);
+ const meta={...memory.aggregateOf(y2019),period:'2022',store:'VARIEDADES'};
+ assert.equal(memory.compatible(meta,V2.commercial,real,V2),true);
+ assert.equal(memory.compatible({...meta,period:'2020'},V2.commercial,real,V2),false);
+ assert.ok(variedades);
+ // A forged configuration never passes.
+ assert.throws(()=>memory.validStore(store,NOW,real,{...V2,cutStarts:{commercial:'2025-01',products:'2026-01'}}),
+  /history_source_config_invalid/);
+ // A malformed or foreign entry still fails closed for the whole store.
+ for(const bad of [{source:'public.vw_faturamento_mensal'},{period:'2019-13'},{summary:'x'.repeat(60)},
+  {store:'OUTRA LOJA'},{window:['08']}])
+  assert.throws(()=>memory.validStore({...store,entries:[{...y2019,...bad}]},NOW,real,V2),/memory_entry_denied/);
+});
+test('a year comparison is remembered with the months it compared; another window is incompatible',()=>{
+ const plan=analyst.planQuestion('compare as vendas de 2019 e 2020',null,real);
+ const window=analyst.compareWindow(plan,real);
+ assert.deepEqual([...window.months],['08','09','10','11','12']);
+ const data=v2data(plan,[row({label:'2019',last_day:'2019-12-31'}),row({label:'2020',last_day:'2020-12-31'})],{window});
+ const store=memory.observe(null,data,plan,NOW,real,V2);
+ assert.deepEqual(store.entries[0].window,['08','09','10','11','12']);
+ const item=curator.curate({businessEvidence:store,now:NOW,policy:{...aggregates,decisions:false},
+  coverage:real,sources:V2}).items[0];
+ assert.deepEqual(item.aggregate,{template:'compare',metric:'records',period:'2019',other_period:'2020',
+  store:null,window:['08','09','10','11','12']});
+ assert.match(item.text,/Cobertura: agosto a dezembro de cada ano/);
+ assert.doesNotMatch(item.text,/jan–mai/);
+ assert.equal(curator.usable(item,NOW,{coverage:real,sources:V2}),true);
+ // Same periods, other compared months (e.g. a coverage that changed): refused.
+ assert.equal(curator.usable({...item,aggregate:{...item.aggregate,window:['01','02']}},NOW,
+  {coverage:real,sources:V2}),false);
+});
+test('same-day rollback V2 → V1 with the real flags: render, agent context, Codex fallback and publication refuse V2 memory, keep decisions',async()=>{
+ const state=dir();
+ const api=async m=>m==='getUpdates'?[]:{};
+ try{
+  runner.saveState(state,'owner-decisions.json',decisions(NOW-3600000));
+  runner.saveState(state,'business-evidence-memory.json',rememberedWithV2(NOW-3600000));
+  // Morning, V2 on: the runner reads its flags once, the keeper stores V2 coverage.
+  const keeperV2=runner.createCoverageKeeper({stateDir:state,liveEnabled:true,clock:()=>NOW,
+   environment:V2_ENV,readLive:async()=>coverage.fromRows(realRows(),NOW)});
+  const covV2=await keeperV2.current();
+  await runner.pollOnce({stateDir:state,api,query:async()=>({}),clock:()=>NOW,autoMemoryEnabled:true,
+   historyCoverage:covV2,historySources:runner.historySourcesFromEnv(V2_ENV)});
+  const curated=runner.loadState(state,'auto-memory.json');
+  assert.deepEqual(curated.items.map(m=>m.kind).sort(),['confirmed_decision','verified_aggregate','verified_aggregate']);
+  assert.equal(curated.items.filter(m=>m.aggregate).length,2);
+  // Same day, rollback: the flags are removed and the process restarts.
+  const later=NOW+3600000;
+  const keeperV1=runner.createCoverageKeeper({stateDir:state,liveEnabled:false,clock:()=>later,
+   environment:V1_ENV,readLive:async()=>{throw Error('MUST_NOT_READ')}});
+  const covV1=await keeperV1.current();
+  assert.equal(covV1,coverage.BASELINE);                        // V2 snapshot not reused
+  const sourcesV1=runner.historySourcesFromEnv(V1_ENV);
+  await runner.pollOnce({stateDir:state,api,query:async()=>({}),clock:()=>later,autoMemoryEnabled:true,
+   historyCoverage:covV1,historySources:sourcesV1});
+  const stale=runner.loadState(state,'auto-memory.json');
+  assert.deepEqual(stale,curated);                               // same day: no new curation
+  const options={coverage:covV1,sources:sourcesV1};
+  const rendered=curator.render(stale,later,options);
+  assert.match(rendered,/Conferir o histórico de vendas/);
+  assert.doesNotMatch(rendered,/Histórico \[comercial\]|2019|📊/);
+  const ctx=JSON.parse(curator.context(stale,'decisão sobre vendas de 2019 e histórico',later,options));
+  assert.deepEqual(ctx.map(x=>x.kind),['confirmed_decision']);
+  const answer=codexFallback.compose({store:stale,question:'decisão sobre vendas de 2019 e histórico',
+   code:'agent_daily_quota',now:later,...options});
+  assert.match(answer,/Decisão confirmada/);assert.doesNotMatch(answer,/Histórico agregado/);
+  assert.throws(()=>codexFallback.compose({store:{...stale,items:stale.items.filter(m=>m.kind!=='confirmed_decision')},
+   question:'quanto vendemos em 2019?',code:'agent_daily_quota',now:later,...options}),/fallback_no_relevant_verified_memory/);
+  const prepared=publication.prepare({store:stale,now:later,...options,
+   principal:{tenant_id:'grupo_erick',user_id:'ae8965c2-9c45-4f5f-8e1e-2a6fce819c7a',authenticated:true},
+   membership:{tenant_id:'grupo_erick',user_id:'ae8965c2-9c45-4f5f-8e1e-2a6fce819c7a',status:'active',
+    allowed_domains:['comercial'],allowed_classifications:['internal'],allowed_visibilities:['owner_only']},
+   verifiedSources:[{tenant_id:'grupo_erick',source_id:'5f3cfe9b-715b-4b5c-a71b-353c1fe00f0b',
+    provider:'telegram_owner_confirmed',status:'verified',
+    reference_digest:publication.sourceDigest(stale.items.find(m=>m.kind==='confirmed_decision').source)}]});
+  assert.equal(prepared.status,'prepared_uncommitted');
+  assert.deepEqual(prepared.rows.map(r=>r.title),['Decisão confirmada — comercial']);
+  // Rolled forward to V2 again: the V2 memories are usable again (bound, not lost).
+  assert.match(curator.render(stale,later,{coverage:covV2,sources:runner.historySourcesFromEnv(V2_ENV)}),/Histórico \[comercial\]/);
+  // Next day under V1 the curation drops them for good.
+  await runner.pollOnce({stateDir:state,api,query:async()=>({}),clock:()=>NOW+DAY,autoMemoryEnabled:true,
+   historyCoverage:covV1,historySources:sourcesV1});
+  assert.deepEqual(runner.loadState(state,'auto-memory.json').items.map(m=>m.kind),['confirmed_decision']);
+ }finally{fs.rmSync(state,{recursive:true,force:true})}
+});
+test('Codex fallback through the runner after a same-day rollback answers from decisions only',async()=>{
+ const state=dir();
+ const sent=[];let id=910000;
+ try{
+  runner.saveState(state,'owner.json',{owner_id:700});
+  runner.saveState(state,'owner-decisions.json',decisions(NOW-3600000));
+  runner.saveState(state,'business-evidence-memory.json',rememberedWithV2(NOW-3600000));
+  const poll=(sourcesEnv,historyCoverage,text)=>runner.pollOnce({stateDir:state,clock:()=>NOW,
+   liveEnabled:true,autoMemoryEnabled:true,historyCoverage,historySources:runner.historySourcesFromEnv(sourcesEnv),
+   agentModel:{chat:async()=>{throw Error('MUST_NOT_CALL_MODEL')}},
+   query:async()=>{throw Error('OTHER_DOMAIN')},readLive:async()=>{throw Error('MUST_NOT_READ')},
+   api:async(m,p)=>{if(m==='getUpdates')return text?[update(id++,700,text)]:[];if(m==='sendMessage')sent.push(p.text);}});
+  await poll(V2_ENV,JSON.parse(JSON.stringify(real)),null);        // V2 curation in the morning
+  assert.equal(runner.loadState(state,'auto-memory.json').items.length,3);
+  // Rollback the same day; the daily agent quota is spent: Codex is not called.
+  runner.saveState(state,'agent-llm-budget.json',{date:new Date(NOW).toISOString().slice(0,10),turns:4});
+  await poll(V1_ENV,coverage.BASELINE,'Analise riscos e decisões de vendas do Grupo Erick em 2019');
+  const answer=sent.at(-1);
+  assert.match(answer,/leitura histórica disponível/);
+  assert.match(answer,/Conferir o histórico de vendas/);
+  assert.doesNotMatch(answer,/Histórico agregado|2019 \(|📊/);
+ }finally{fs.rmSync(state,{recursive:true,force:true})}
+});
+test('legacy memory without structured metadata is never offered; human decisions stay',()=>{
+ const at=NOW-3600000;
+ const store=curator.curate({ownerDecisions:decisions(at),businessEvidence:null,now:NOW,policy:aggregates,
+  coverage:coverage.BASELINE,sources:V1});
+ // An aggregate consolidated before this change: text and source only.
+ const legacy={id:'f'.repeat(64),tenant_id:'grupo_erick',kind:'verified_aggregate',retention:'short',
+  visibility:'owner_only',domain:'comercial',source:V1.commercial,
+  text:'Período: 2026-05 | • Registros: 4.000',at:new Date(at).toISOString(),
+  expires_at:new Date(at+14*DAY).toISOString()};
+ const mixed={...store,items:[...store.items,legacy]};
+ assert.equal(curator.check(mixed,NOW),mixed);                     // readable, not fatal
+ for(const options of [{coverage:coverage.BASELINE,sources:V1},{coverage:real,sources:V2}]){
+  assert.deepEqual(curator.active(mixed,NOW,options).map(m=>m.kind),['confirmed_decision']);
+  assert.doesNotMatch(curator.render(mixed,NOW,options),/Registros: 4\.000/);
+ }
+ assert.throws(()=>curator.check({...mixed,items:[...store.items,{...legacy,aggregate:{period:'2026-05'}}]},NOW),
+  /autocurated_item_invalid/);
+ // A legacy evidence entry (no store/window) is readable but evicted.
+ const plan=analyst.planQuestion('quanto vendemos em maio de 2026?',null,coverage.BASELINE);
+ const entry=memory.observe(null,evidence(plan,[row()]),plan,NOW,coverage.BASELINE,V1).entries[0];
+ const {store:_s,window:_w,...old}=entry;
+ const legacyStore={schema:1,tenant_id:'grupo_erick',scope:'enterprise',entries:[old]};
+ assert.deepEqual(memory.validStore(legacyStore,NOW,coverage.BASELINE,V1).entries,[]);
+ assert.throws(()=>memory.validEntry(old,NOW,coverage.BASELINE,V1),/memory_entry_denied/);
+});
+test('the daily curation and its day cursor never stop the Telegram loop; failures are audited once',async()=>{
+ const state=dir();
+ const api=async m=>m==='getUpdates'?[]:{};
+ const poll=at=>runner.pollOnce({stateDir:state,api,query:async()=>({}),clock:()=>at,autoMemoryEnabled:true,
+  historyCoverage:JSON.parse(JSON.stringify(real)),historySources:V2});
+ const audits=()=>fs.readFileSync(path.join(state,'audit.jsonl'),'utf8').trim().split('\n').map(JSON.parse)
+  .filter(e=>e.event==='auto_memory_daily');
+ try{
+  runner.saveState(state,'business-evidence-memory.json',rememberedWithV2());
+  await poll(NOW);
+  assert.equal(runner.loadState(state,'auto-memory.json').items.length,2);
+  // Corrupt evidence store: audited as failed, memory kept, loop alive, no retry today.
+  runner.saveState(state,'business-evidence-memory.json',{schema:2,tenant_id:'grupo_erick',scope:'enterprise',entries:[]});
+  await poll(NOW+DAY);await poll(NOW+DAY+60000);
+  assert.equal(runner.loadState(state,'auto-memory.json').items.length,2);
+  assert.deepEqual(runner.loadState(state,'auto-memory-day.json'),{day:'2026-11-26',policy_version:2,status:'failed'});
+  // Unreadable day cursor (not JSON, then oversized): audited, rewritten, loop alive.
+  fs.writeFileSync(path.join(state,'auto-memory-day.json'),'{not json',{mode:0o600});
+  await poll(NOW+2*DAY);
+  fs.writeFileSync(path.join(state,'auto-memory-day.json'),JSON.stringify({day:'x'.repeat(9000)}),{mode:0o600});
+  await poll(NOW+3*DAY);
+  assert.deepEqual(runner.loadState(state,'auto-memory-day.json'),{day:'2026-11-28',policy_version:2,status:'failed'});
+  const failed=audits().filter(e=>e.status==='failed');
+  assert.equal(failed.length,3);
+  assert.equal(failed[0].code,'memory_store_denied');
+  for(const f of failed)assert.deepEqual(Object.keys(f).sort(),['at','code','event','status']);
+ }finally{fs.rmSync(state,{recursive:true,force:true})}
+});
+test('no module reads process.env for the history sources: the runner hands its configuration',async()=>{
+ const before=process.env.HERMES_HISTORY_COMMERCIAL_VIEW;
+ process.env.HERMES_HISTORY_COMMERCIAL_VIEW=V2.commercial;     // must change nothing below
+ try{
+  assert.throws(()=>analyst.sourceConfigFromEnv(),/history_source_config_invalid/);
+  assert.match(analyst.sqlFor().period,/monthly_commercial_2025_2026_v1/);
+  const plan=analyst.planQuestion('quanto vendemos em maio de 2026?',null,coverage.BASELINE);
+  const data=v2data(plan,[row()]);
+  assert.throws(()=>analyst.reply(data,plan,coverage.BASELINE),/analyst_reply_denied/);
+  assert.match(analyst.reply(data,plan,coverage.BASELINE,V2),/monthly_commercial_v2/);
+  const client={query:async q=>{assert.match(q.text,/monthly_commercial_2025_2026_v1/);
+   return {rows:[{records:'100',cancelled:'10',noncancelled:'90',amount:'9000.00',last_day:'2026-05-31',
+    source_last_day:'2026-06-08',scope_last_day:null}]};}};
+  assert.equal((await analyst.execute(client,plan,()=>new Date(NOW),coverage.BASELINE)).source,V1.commercial);
+  assert.throws(()=>require('../src/runtime/hermes-seller-templates').sourceFromEnv(),/seller_source_config_invalid/);
+  assert.throws(()=>runner.createCoverageKeeper({stateDir:dir(),liveEnabled:false,clock:()=>NOW}),
+   /history_source_config_invalid/);
+  assert.throws(()=>runner.storedCoverage(dir(),NOW),/history_source_config_invalid/);
+  assert.throws(()=>runner.historySourcesFromEnv(),/history_source_config_invalid/);
+  for(const file of ['hermes-analyst-templates','hermes-seller-templates','hermes-business-evidence-memory',
+   'hermes-automemory-curator','hermes-codex-fallback','hermes-brain-automemory-publication',
+   'hermes-governed-agent','hermes-telegram-private-channel']){
+   const source=fs.readFileSync(path.join(__dirname,'../src/runtime',file+'.js'),'utf8')
+    .replace(/\/\/.*$/gm,'');
+   assert.doesNotMatch(source,/process\.env/,file);
+  }
+ }finally{
+  if(before===undefined)delete process.env.HERMES_HISTORY_COMMERCIAL_VIEW;
+  else process.env.HERMES_HISTORY_COMMERCIAL_VIEW=before;
+ }
 });
 test('the coverage query lists every store and month held, not MIN/MAX',()=>{
  assert.match(analyst.SQL.coverage,/^SELECT 'commercial' AS scope,raw_store,month,MAX\(last_day\) AS last_day FROM hermes_history\.monthly_commercial_2025_2026_v1 WHERE month IS NOT NULL GROUP BY raw_store,month UNION ALL SELECT 'products',NULL,month,NULL FROM hermes_history\.monthly_product_activity_v1 WHERE month IS NOT NULL GROUP BY month ORDER BY 1,3,2 LIMIT 5000$/);

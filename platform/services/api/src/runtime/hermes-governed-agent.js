@@ -108,7 +108,11 @@ function storeFooter(storeDays,sourceDay,now){
 async function runTurn({goal,model,readHistory,readCommercial,readBusinessContext=()=> '[]',
  readDecisionContext=()=> '[]',readAutoMemoryContext=()=> '[]',
  readCentralBrainContext=async()=>[],readCachedAnswer=()=>null,
- writeCachedAnswer=async()=>{},clock=()=>Date.now(),coverage=coverageOf.BASELINE}){
+ writeCachedAnswer=async()=>{},clock=()=>Date.now(),coverage=coverageOf.BASELINE,
+ historySources=analyst.DEFAULT_SOURCES}){
+ // The source configuration the runner started with (V1 by default): history
+ // evidence and remembered aggregates from any other source are refused.
+ const configured=analyst.checkSources(historySources);
  const question=safeGoal(goal);
  if(typeof model?.chat!=='function'||typeof readHistory!=='function'||typeof readCommercial!=='function')
   throw Error('agent_dependencies_missing');
@@ -156,7 +160,7 @@ async function runTurn({goal,model,readHistory,readCommercial,readBusinessContex
       storeDays.set(store,{day:r.scope_last_day,explicit:Boolean(step.plan.store)});
     }
    }
-   const formatted=analyst.reply(verified,step.plan,coverage);
+   const formatted=analyst.reply(verified,step.plan,coverage,configured);
    if(typeof formatted!=='string'||formatted.length>2200)throw Error('agent_history_evidence_denied');
    evidence.push({source:verified.source,summary:formatted});
    sources.push(verified.source);
@@ -207,7 +211,7 @@ async function runTurn({goal,model,readHistory,readCommercial,readBusinessContex
    Date.parse(x.at)>clock()+60000||Date.parse(x.expires_at)<=clock()||
    (x.kind==='confirmed_decision'&&!/^owner_confirmed_telegram:[a-f0-9]{12}$/.test(x.source))||
    (x.kind==='verified_aggregate'&&![
-    analyst.SOURCE,analyst.PRODUCT_SOURCE].includes(x.source)))return true;
+    configured.commercial,configured.products].includes(x.source)))return true;
   return false;
  }))throw Error('agent_auto_memory_context_unsafe');
  const memoryFootnote=curations.length?
