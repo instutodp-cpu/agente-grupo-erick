@@ -131,3 +131,21 @@ test('every aggregate consumer is bound to the configured source, never to proce
     assert.doesNotMatch(source,/process\.env/,file);
   }
 });
+
+test('seller performance follow-up is additive and has a definition-only rollback',()=>{
+ const forward=migration('057_optimize_monthly_seller_activity_v1.sql');
+ const rollback=migration('rollback/057_restore_monthly_seller_activity_v1.sql');
+ for(const sql of [forward,rollback]){
+  assert.match(sql,/CREATE OR REPLACE VIEW hermes_history\.monthly_seller_activity_v1 AS/);
+  assert.match(sql,/seller_view_missing_or_owner_mismatch/);
+  assert.match(sql,/hermes_history_reader com atributos inesperados/);
+  assert.doesNotMatch(sql,/^\s*(DROP|GRANT|REVOKE|ALTER ROLE|CREATE INDEX|CREATE MATERIALIZED VIEW)\b/m);
+ }
+ assert.match(forward,/INNER JOIN calendar ON left\(date_text, 10\) = calendar\.date_prefix/);
+ assert.match(forward,/current_date - date '2000-01-01'/);
+ assert.doesNotMatch(forward,/LEFT JOIN|FULL JOIN|date_text::date|to_date\(/);
+ const original=migration('056_create_monthly_seller_activity_v1.sql')
+  .split('CREATE VIEW hermes_history.monthly_seller_activity_v1 AS\n')[1].split(';\n\nCOMMENT ON VIEW')[0];
+ assert.equal(rollback.split('CREATE OR REPLACE VIEW hermes_history.monthly_seller_activity_v1 AS\n')[1]
+  .split(';\n\nCOMMIT')[0],original);
+});

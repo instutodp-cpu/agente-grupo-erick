@@ -26,6 +26,9 @@ const setRole=async(pool,role,work)=>{
  try{
   await client.query('SET ROLE '+role);
   return await work(client);
+ }catch(error){
+  try{await client.query('ROLLBACK')}catch{}
+  throw error;
  }finally{
   try{await client.query('RESET ROLE')}catch{}
   client.release();
@@ -44,9 +47,52 @@ const asRole=async(pool,role,work)=>{
   throw error;
  }finally{client.release()}
 };
+
+const SELLER_OPTIMIZATION='057_optimize_monthly_seller_activity_v1.sql';
+const SELLER_ROLLBACK='rollback/057_restore_monthly_seller_activity_v1.sql';
+async function verifySellerOptimization(pool,label){
+ const apply=name=>setRole(pool,'hermes_migration_runner',c=>c.query(migration(name)));
+ // Always compare to the committed 056 definition, not to a previous optimized run.
+ await apply(SELLER_ROLLBACK);
+ const rows=async()=> (await pool.query(
+  'SELECT * FROM hermes_history.monthly_seller_activity_v1 ORDER BY month,raw_store,seller_code')).rows;
+ const definition=async()=> (await pool.query(
+  "SELECT pg_get_viewdef('hermes_history.monthly_seller_activity_v1'::regclass,true) AS sql")).rows[0].sql;
+ const metadata=async()=> (await pool.query(`SELECT c.oid,c.relowner,c.relacl::text,c.reloptions
+  FROM pg_class c WHERE c.oid='hermes_history.monthly_seller_activity_v1'::regclass`)).rows;
+ const before=await rows(),oldDefinition=await definition(),identity=await metadata();
+ const v1=await pool.query("SELECT pg_get_viewdef('hermes_history.monthly_commercial_2025_2026_v1'::regclass,true) AS sql");
+ await setRole(pool,'hermes_migration_runner',c=>c.query(
+  'CREATE VIEW hermes_history.seller_dependency_probe AS SELECT * FROM hermes_history.monthly_seller_activity_v1'));
+ for(const name of [SELLER_OPTIMIZATION,SELLER_OPTIMIZATION,SELLER_ROLLBACK,SELLER_OPTIMIZATION]){
+  await apply(name);
+  assert.deepEqual(await rows(),before,label+' full old/new/rollback equivalence');
+  assert.deepEqual(await metadata(),identity,label+' view OID/owner/grants/options preserved');
+  assert.deepEqual((await pool.query("SELECT pg_get_viewdef('hermes_history.monthly_commercial_2025_2026_v1'::regclass,true) AS sql")).rows,v1.rows);
+  assert.equal((await pool.query('SELECT count(*)::int AS n FROM hermes_history.seller_dependency_probe')).rows[0].n,before.length);
+  if(name===SELLER_ROLLBACK)assert.equal(await definition(),oldDefinition);
+ }
+ await pool.query('DROP VIEW hermes_history.seller_dependency_probe');
+ const acl=await pool.query(`SELECT x.grantee,x.privilege_type FROM pg_class c
+  CROSS JOIN LATERAL aclexplode(c.relacl) x
+  WHERE c.oid='hermes_history.monthly_seller_activity_v1'::regclass AND x.grantee=0`);
+ assert.equal(acl.rows.length,0,'PUBLIC has no explicit grant');
+ await asRole(pool,'hermes_history_reader',c=>c.query('SELECT * FROM hermes_history.monthly_seller_activity_v1 LIMIT 1'));
+ for(const role of ['anon','authenticated']){
+  await assert.rejects(asRole(pool,role,c=>c.query(
+   'SELECT * FROM hermes_history.monthly_seller_activity_v1 LIMIT 1')),e=>e.code==='42501');
+ }
+ for(const role of ['hermes_history_reader','anon','authenticated']){
+  await assert.rejects(asRole(pool,role,c=>c.query(
+   'SELECT * FROM softcom_import.cadastro_de_vendas LIMIT 1')),e=>e.code==='42501');
+ }
+ console.log('Hermes seller optimization '+label+': exact equivalence, rollback, dependency, owner and ACL PASS ('+before.length+' aggregates)');
+}
+
 async function main(){
  const pool=new Pool({connectionString:DATABASE_URL,max:2,connectionTimeoutMillis:5000});
  try{
+  await pool.query('DROP VIEW IF EXISTS hermes_history.seller_dependency_probe');
   await pool.query('DROP VIEW IF EXISTS hermes_history.monthly_seller_activity_v1');
   await pool.query('DROP VIEW IF EXISTS hermes_history.monthly_commercial_v2');
   await pool.query('DROP SCHEMA IF EXISTS hermes_history CASCADE');
@@ -144,6 +190,40 @@ async function main(){
   }
   console.log('Hermes BI migration isolation: PASS');
 
+
+  // Exercise date grammar, leap days, negative/blank/invalid amounts, equal
+  // codes across stores and values that must NEVER be cast on excluded rows.
+  await pool.query("CREATE VIEW hermes_history.monthly_commercial_2025_2026_v1 AS SELECT 42 AS sentinel");
+  await pool.query(`INSERT INTO softcom_import.cadastro_de_vendas VALUES
+    ('2000-02-29','CALCADOS','007','false','-3,25'),
+    ('2000-02-30','CALCADOS','7','false','1'),
+    ('2024-02-29T23:59:59','CALCADOS','7','false','0.01'),
+    ('29/02/2024 00:00:00','MAGAZINE','7','TRUE','0.02'),
+    ('2024-02-29Xinvalid','MAGAZINE','7','false','100'),
+    (' 2026-01-01 ',' CALCADOS ',' 007 ','unknown',NULL),
+    ('2026-01-01T','MAGAZINE','007','false',''),
+    ('2026-01-01Ttail','MAGAZINE','007','false','abc'),
+    ('2026-01-01  tail','MAGAZINE','007','false','1.001'),
+    ('2026-00-10','CALCADOS','7','false','1'),
+    ('2026-13-01','CALCADOS','7','false','1'),
+    ('0000-01-01','CALCADOS','7','false','1'),
+    ('9999-01-01','CALCADOS','7','false','1');
+   INSERT INTO softcom_import.cadastro_de_vendas
+    SELECT d,'CALCADOS','77',c,repeat('9',131073)
+    FROM (VALUES ('2026-02-31','false'),('not-a-date','false'),
+     ('2099-01-01','false'),('2026-01-01','true')) x(d,c);
+   INSERT INTO softcom_import.cadastro_de_vendas VALUES
+    (current_date::text,'CALCADOS','7','false','2.00'),
+    ((current_date+1)::text,'CALCADOS','7','false','2.00');`);
+  await verifySellerOptimization(pool,'edge fixtures');
+  await pool.query('ALTER ROLE hermes_history_reader INHERIT');
+  try{
+   await assert.rejects(setRole(pool,'hermes_migration_runner',c=>c.query(migration(SELLER_OPTIMIZATION))),
+    /hermes_history_reader com atributos inesperados/);
+  }finally{await pool.query('ALTER ROLE hermes_history_reader NOINHERIT')}
+  await assert.rejects(setRole(pool,'anon',c=>c.query(migration(SELLER_OPTIMIZATION))),
+   /seller_view_missing_or_owner_mismatch/);
+
   // Production-sized synthetic history; no customer or production data.
   // Keep this gate on the actual runtime SQL, not a simplified benchmark.
   await pool.query('TRUNCATE softcom_import.cadastro_de_vendas');
@@ -158,6 +238,20 @@ CROSS JOIN LATERAL (SELECT (date '2019-07-01'+((i%84)::text||' months')::interva
 INSERT INTO softcom_import.cadastro_de_vendas SELECT '2011-04-12','CALCADOS','1','false','10.00' FROM generate_series(1,8);
 INSERT INTO softcom_import.cadastro_de_vendas VALUES(NULL,'CALCADOS','1','false','10.00'),('','CALCADOS','1','false','10.00');
 ANALYZE softcom_import.cadastro_de_vendas;`);
+
+  // Model the raw table's physical width as well as its row count.
+  // Production preflight: 365,494,272 heap bytes, work_mem 2184kB, jit off.
+  // Entirely synthetic unused padding: no production export, no new runtime field.
+  await pool.query(`ALTER TABLE softcom_import.cadastro_de_vendas ADD COLUMN synthetic_padding text;
+   ALTER TABLE softcom_import.cadastro_de_vendas ALTER COLUMN synthetic_padding SET STORAGE PLAIN;
+   UPDATE softcom_import.cadastro_de_vendas SET synthetic_padding=repeat('synthetic-only-',55);
+   ANALYZE softcom_import.cadastro_de_vendas;`);
+  await pool.query("SET work_mem='2184kB'");
+  await pool.query("SET jit=off");
+  console.log('Hermes BI synthetic heap bytes: '+(await pool.query(
+   "SELECT pg_relation_size('softcom_import.cadastro_de_vendas')::text AS bytes")).rows[0].bytes);
+  await verifySellerOptimization(pool,'wide full history');
+
   const analyst=require('../services/api/src/runtime/hermes-analyst-templates');
   const sellerTemplates=require('../services/api/src/runtime/hermes-seller-templates');
   const sql=analyst.sqlFor(analyst.sourceConfigFromEnv({
@@ -167,12 +261,15 @@ ANALYZE softcom_import.cadastro_de_vendas;`);
    ['stores',sql.stores,['2025'],6],
    ['period',sql.period,['2025','CALCADOS'],1],
    ['compare',sql.compare,['2024','2025','CALCADOS',['01','02','03','04','05','06','07','08','09','10','11','12']],2],
-   ['seller',sellerTemplates.sqlFor('ticket',sellerTemplates.SELLER_SOURCE),['2025','CALCADOS'],10]
+   ['seller',sellerTemplates.sqlFor('ticket',sellerTemplates.SELLER_SOURCE),['2025','CALCADOS'],10],
+   ['seller-month-all-stores',sellerTemplates.sqlFor('ticket',sellerTemplates.SELLER_SOURCE),['2026-05',null],10]
   ];
   const evidence={};
   for(const [name,text,values,rows] of checks){
    evidence[name]=await asRole(pool,'hermes_history_reader',async client=>{
     await client.query("SET LOCAL statement_timeout='5s'");
+    await client.query("SET LOCAL work_mem='2184kB'");
+    await client.query("SET LOCAL jit=off");
     const started=performance.now();
     const result=await client.query({text,values,query_timeout:5000});
     const elapsed=Math.round(performance.now()-started);
@@ -207,6 +304,7 @@ ANALYZE softcom_import.cadastro_de_vendas;`);
   assert.deepEqual(totals.rows,[{registered:'439722',months:85,gap_rows:0,discrepancies:0}]);
   console.log('Hermes BI production-sized synthetic reconciliation: PASS');
  }finally{
+  await pool.query('DROP VIEW IF EXISTS hermes_history.seller_dependency_probe');
   await pool.query('DROP VIEW IF EXISTS hermes_history.monthly_seller_activity_v1');
   await pool.query('DROP VIEW IF EXISTS hermes_history.monthly_commercial_v2');
   await pool.query('DROP SCHEMA IF EXISTS hermes_history CASCADE');
