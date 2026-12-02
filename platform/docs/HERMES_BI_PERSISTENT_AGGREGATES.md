@@ -1,8 +1,11 @@
-# Hermes — agregados persistentes da V2 comercial e de vendedores (057)
+# Hermes — agregados persistentes da V2 comercial e de vendedores (057–059)
 
-Status: migration 057 para revisão. Nada é aplicado automaticamente. A aplicação
-em produção segue `HERMES_BI_AGGREGATES_PRODUCTION_APPLICATION.md`, e as flags
-V2 e de vendedores continuam desligadas até uma aprovação específica.
+Status: migrations 057, 058 e 059 para revisão. Nada é aplicado automaticamente.
+
+- A aplicação em produção segue `HERMES_BI_AGGREGATES_PRODUCTION_APPLICATION.md`.
+- **A 057 altera a tabela de origem** (um gatilho) e exige aprovação humana
+  antes de ser aplicada (critério C0 do procedimento).
+- As flags V2 e de vendedores continuam desligadas até uma aprovação específica.
 
 ## 1. Ponto de partida (produção, 02/12/2026)
 
@@ -42,209 +45,243 @@ produção ficaram cerca de 3,3× os do ensaio.
 As três causas, todas no corpo das views de 055/056:
 
 1. **Materialização intermediária.** O CTE `raw AS MATERIALIZED` copia as 440
-   mil linhas da tabela bruta (quatro ou cinco colunas de texto) para um
-   tuplestore. Com 2 MB de `work_mem`, ele vai para o disco: cerca de 2.350
-   blocos gravados.
-2. **Processamento repetido.** O mesmo tuplestore é lido duas vezes: uma para os
-   textos de data distintos e outra para a junção com as datas interpretadas.
-   Além disso, **cada pergunta do Hermes recalcula a view inteira**: varre a
-   tabela de 365 MB, interpreta as datas e agrega tudo, mesmo para devolver
-   uma loja num mês.
-3. **Spill para disco.** O agrupamento final por mês e loja é feito por
-   ordenação de todas as 440 mil linhas (`external merge`, cerca de 20 MB):
-   mais 5.000 blocos temporários.
-
-Só a leitura da tabela bruta custa cerca de 0,15 s no ensaio (cerca de 0,5 s em
-produção). O resto é trabalho repetido a cada pergunta.
+   mil linhas da tabela bruta para um tuplestore. Com 2 MB de `work_mem`, ele
+   vai para o disco: cerca de 2.350 blocos gravados.
+2. **Processamento repetido.** O tuplestore é lido duas vezes, e **cada
+   pergunta do Hermes recalcula a view inteira** sobre a tabela de 365 MB.
+3. **Spill para disco.** O agrupamento final ordena as 440 mil linhas em disco
+   (`external merge`): mais 5.000 blocos temporários.
 
 ## 3. Alternativas comparadas
 
 Medidas no mesmo ensaio, com as consultas B1–B9 do procedimento. A coluna
 "produção" estima ×3,3, a razão observada.
 
-| Alternativa | B2–B6 | B7–B9 | Produção (estimada) | Exata | Observação |
-| --- | --- | --- | --- | --- | --- |
-| A. 055/056 como estão | 1,08–1,45 s | 1,34–1,87 s | 3,9–8,4 s (medido) | sim | é o problema |
-| B. Views otimizadas no estilo da 057 da PR #589 (dicionário de datas) | 0,86–1,43 s | 1,21–1,70 s | 3–5 s | sim (provado) | ganho de 15–30%. O planejador leva o `HAVING` das lojas para o `WHERE` da tabela bruta, estima 13 mil linhas (são 440 mil) e escolhe junção por ordenação com spill. Nos vendedores, o spill cresce para 12.500 blocos |
-| C. View com pré-agregação por dia, loja e cancelamento | 0,37–0,51 s | — | 1,2–1,7 s | sim (provado) | só serve à comercial. Nos vendedores os grupos passam de 200 mil e o ganho some. Não chega a 1 s |
-| D. Tabela intermediária tipada (uma linha por venda, já interpretada) | 65–100 ms | 230–340 ms | 0,2–1,1 s | sim (provado) | 33 MB a mais. Precisa da mesma atualização e da mesma guarda de atualidade de E, e é 100× mais lenta que E |
-| **E. Agregados finais persistidos com guarda de atualidade (escolhida)** | **0,4–0,7 ms** | **3–6 ms** | **< 25 ms** | **sim (provado)** | sem blocos temporários. Atualização de cerca de 3,7 s no ensaio, uma vez por importação |
-| F. Atualização incremental | — | — | — | — | exigiria um gatilho na tabela bruta da importação Softcom, ou uma comparação por mês que custa uma varredura completa, o mesmo custo da atualização completa. A fonte está parada desde 08/06/2026, e a atualização completa leva segundos por importação. Rejeitada |
-| G. `MATERIALIZED VIEW` no lugar das tabelas | igual a E | igual a E | — | — | `REFRESH` sem `CONCURRENTLY` bloqueia os leitores durante toda a atualização, o que faria o Hermes passar dos 5 s. Com `CONCURRENTLY`, faz uma diferença mais lenta. São duas instruções, portanto duas leituras da fonte, e não admite `CHECK`, `NOT NULL` nem RLS. As tabelas permitem uma instrução só, um retrato da fonte para os dois agregados e a assinatura gravada na mesma transação |
+| Alternativa | B2–B6 | B7–B9 | Produção (estimada) | Observação |
+| --- | --- | --- | --- | --- |
+| A. 055/056 como estão | 1,08–1,45 s | 1,34–1,87 s | 3,9–8,4 s (medido) | é o problema |
+| B. Views otimizadas no estilo da 057 original da PR #589 | 0,86–1,43 s | 1,21–1,70 s | 3–5 s | ganho de 15–30%. O `HAVING` das lojas vira filtro da tabela bruta, a estimativa cai para 13 mil linhas e o plano usa ordenação com spill |
+| C. View com pré-agregação por dia, loja e cancelamento | 0,37–0,51 s | — | 1,2–1,7 s | só serve à comercial |
+| D. Tabela intermediária tipada | 65–100 ms | 230–340 ms | 0,2–1,1 s | 33 MB a mais. Precisa da mesma atualização e guarda de E, e é muito mais lenta |
+| **E. Agregados finais persistidos com guarda de atualidade (escolhida)** | **0,9–1,7 ms** | **3,6–4,5 ms** | **< 25 ms** | sem blocos temporários. Atualização de cerca de 3 s no ensaio, uma vez por importação |
+| F. Atualização incremental | — | — | — | Recalcular só os meses tocados exige saber quais foram, por gatilho por linha ou por comparação. A comparação custa uma varredura completa, o mesmo que a atualização completa, e a fonte está parada desde 08/06/2026. Rejeitada; o gatilho da 057 é por instrução e não recalcula nada |
+| G. `MATERIALIZED VIEW` no lugar das tabelas | igual a E | igual a E | — | `REFRESH` bloqueia os leitores (ou faz uma diferença lenta com `CONCURRENTLY`). São duas instruções, portanto duas leituras da fonte. Não registra na mesma transação o snapshot de que partiu |
 
-O B1 do ensaio (cobertura) caiu de 0,68–0,78 s para 23–40 ms. O que sobra é a
-view de produtos da V1, que fica fora do escopo: no ensaio é uma fixture, e em
-produção será medida à parte (B1p).
+O B1 do ensaio caiu de 0,68–0,78 s para 33–36 ms. O que sobra é a view de
+produtos da V1, fora do escopo: o procedimento mede o B1p à parte e traz a
+investigação dele.
 
-## 4. Desenho da 057
+## 4. O P0 da auditoria e a correção
 
-**055 e 056 não mudam.** As duas views aplicadas são renomeadas para
-`monthly_commercial_v2_live` e `monthly_seller_activity_v1_live`. Mantêm OID,
-definição, opções e dono, e passam a ser a **única** fonte dos retratos. Assim:
+**O P0.** A primeira versão desta PR (`f174dab`) decidia a atualidade pelos
+contadores de estatística: `pg_stat_get_tuples_*`, `relfilenode` e
+`track_counts`. Estatísticas são assíncronas: uma escrita confirmada fica
+visível na tabela antes de os contadores dela serem publicados. A publicação
+acontece quando a sessão que escreveu fica ociosa, e pode levar até 60 s.
+Além disso, a atualização gravava contadores lidos de novo depois da
+comparação.
 
-- o retrato é, por construção, o que 055/056 calculam;
-- a reconciliação compara o retrato com elas linha a linha;
-- o rollback apenas renomeia de volta.
+**Reproduzido** em PostgreSQL 16 e 17.6. O escritor confirma uma venda e
+continua ocupado. Meio segundo depois:
 
-Objetos novos, todos do dono (`postgres`):
+- a tabela bruta tem 2 linhas;
+- a guarda dizia `fresh = true`;
+- o contrato respondia **1** (retrato desatualizado), enquanto a view ao vivo dizia 2.
+
+**A correção: atualidade por MVCC, não por estatística.**
+
+| Avaliação pedida | Decisão |
+| --- | --- |
+| 1. Gatilho por instrução que registra a versão da fonte | **Adotado (057).** `AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ... FOR EACH STATEMENT`, `ENABLE ALWAYS`. Grava, **na mesma transação da escrita**, o id da transação em `hermes_history.source_change_log`: uma linha por transação, `ON CONFLICT DO NOTHING`. Não recalcula agregados nem lê linhas |
+| 2. Controle de versão pelo processo de importação | **Rejeitado como única garantia.** Qualquer outro caminho contornaria o controle: SQL Editor, outro script, `COPY` manual ou o painel do Supabase. Só um gatilho na tabela vê todos. O registro de cada importação (arquivo, totais) pode complementar a auditoria no futuro |
+| 3. Consistência MVCC entre versão, agregados e metadados | A atualização lê a fonte, os dois agregados, a data futura mais próxima, o catálogo e `pg_current_snapshot()` em **uma única instrução**, com o mesmo snapshot. Tudo o que ela grava vem dessa instrução, sem segunda leitura. Retratos, controle e auditoria são confirmados juntos |
+| 4. Concorrência entre importação, atualização e consultas | Ver abaixo. Escritores não esperam uns pelos outros (chaves diferentes). Leitores nunca esperam a atualização. Atualizações são serializadas (`LOCK ... EXCLUSIVE`, ou `NOWAIT` na automática) |
+| 5. Substituição ou recriação da tabela de origem | `DROP TABLE` é barrado pelas views que dependem da tabela. Com `CASCADE`, o contrato some e o Hermes falha fechado. Renomear ou reescrever a tabela, ou mexer no gatilho, desliga o retrato, e a atualização recusa se o nome não aponta para a tabela do gatilho e das views |
+| 6. Privilégios mínimos, RLS e funções | O leitor não ganha nada. Registro, retratos, controle e auditoria só do dono, com RLS ligada e sem política. As funções `SECURITY DEFINER` (registro e atualização automática) têm `search_path` fixo, não recebem argumentos e não têm `EXECUTE` para ninguém, salvo o papel da 059 na automática |
+
+**Como a guarda decide (`history_aggregate_freshness`).** Com o snapshot do
+próprio leitor, o retrato vale só se tudo isto for verdade:
+
+1. **Nenhum registro de escrita confirmado fora do snapshot da atualização:**
+   `pg_visible_in_snapshot(xid, snapshot) = false` para nenhum registro
+   visível. Uma escrita confirmada e o registro dela são visíveis juntos, sem
+   espera. Uma escrita desfeita não deixa registro.
+2. **Catálogo idêntico ao que a atualização viu.** Pelo `xmin` das linhas de
+   catálogo:
+   - o gatilho está `ALWAYS`;
+   - a função dele e o registro de escritas são os mesmos;
+   - a tabela de origem é a mesma, o que pega `TRUNCATE`, `VACUUM FULL`,
+     `ALTER`, troca de nome e reescrita sem DML;
+   - as duas views `*_live` são as mesmas.
+
+   Desativar o gatilho, escrever e reativar também muda o `xmin`.
+3. **Calendário.** `last_included_day <= hoje < next_change_key`, a única
+   dependência de tempo de 055/056.
+
+Qualquer linha ausente vira `false`, e a resposta passa a ser ao vivo. As
+estatísticas ficam só como telemetria do procedimento, nunca como prova.
+
+**Concorrência, caso a caso** (todos provados no CI, sem espera):
+
+| Situação | Resultado |
+| --- | --- |
+| Escrita confirmada, consulta logo depois, com o escritor ainda ocupado | Ao vivo na hora: o registro foi confirmado com a escrita |
+| Escrita em andamento durante a atualização | Excluída do retrato e invisível ao leitor. Ao ser confirmada, o retrato cai na hora |
+| Escrita confirmada depois da leitura final e antes do `COMMIT` da atualização | O id não está no snapshot gravado: o retrato já nasce desatualizado e o leitor recebe ao vivo |
+| Duas importações concorrentes | Não se bloqueiam. Cada confirmação derruba o retrato |
+| Importação desfeita, inclusive `TRUNCATE` ou só um savepoint | Nenhum registro; o retrato continua valendo |
+| Duas atualizações | Serializadas. A automática responde `busy` |
+| Reinício, reset ou cache de estatísticas | Irrelevante |
+
+**Limites conhecidos:**
+
+- **Desativar o gatilho, escrever e reativar** (dono ou superusuário): é
+  detectado, porque o `xmin` do gatilho muda.
+- **`session_replication_role = replica`:** não desliga o gatilho, que é
+  `ALWAYS`.
+- **Apagar linhas do registro à mão** (dono de `hermes_history`): não é
+  detectado. É adulteração administrativa, fora do modelo de ameaça, como
+  editar diretamente as próprias tabelas de controle. Truncar o registro é
+  detectado.
+
+## 5. Desenho (057–059)
+
+**057 — registro transacional (altera a tabela de origem).**
+
+- `source_change_log(xid xid8 PRIMARY KEY, changed_at)`, com RLS.
+- `record_source_change()`: `SECURITY DEFINER`, `search_path` fixo, sem
+  `EXECUTE` para ninguém. O gatilho não precisa desse privilégio, e quem
+  escreve não precisa de privilégio em `hermes_history`.
+- O gatilho por instrução, `ALWAYS`.
+- Se o registro falhar, a escrita falha junto: consistência acima da
+  disponibilidade da importação.
+
+**058 — agregados persistentes.** 055 e 056 não mudam: as views aplicadas são
+renomeadas para `*_live`, com mesmo OID, definição e opções, e viram a **única**
+fonte dos retratos.
 
 | Objeto | Papel |
 | --- | --- |
-| `monthly_commercial_v2_snapshot` e `monthly_seller_activity_v1_snapshot` | As linhas exatas das views ao vivo. Mesmas colunas e tipos, `NOT NULL`, chave primária e RLS ligada sem política |
-| `history_aggregate_refresh` | Uma linha com o estado da fonte no momento do retrato e as assinaturas |
-| `history_aggregate_status` | Calcula na hora se o retrato ainda vale (`fresh`) |
-| `monthly_commercial_v2` e `monthly_seller_activity_v1` | **O contrato do Hermes, mesmos nomes e colunas.** `UNION ALL` de dois ramos com o mesmo valor de `fresh`, calculado uma vez por consulta: o retrato quando `fresh`, a view ao vivo quando não. Cada ramo tem um filtro único (`One-Time Filter`), e o ramo descartado nem é executado (`never executed` no plano) |
-| `refresh_history_aggregates()` | Refaz os dois retratos. Só o dono executa; sem `SECURITY DEFINER` e com `search_path` fixo |
+| `*_snapshot` | As linhas exatas das views ao vivo; `NOT NULL`, chave primária, RLS |
+| `history_aggregate_refresh` | O snapshot MVCC da leitura, as versões de catálogo, os limites de calendário e as assinaturas |
+| `history_aggregate_refresh_runs` | Auditoria de cada atualização bem-sucedida e de cada falha automática |
+| `history_aggregate_freshness` | A guarda |
+| `history_aggregate_status` | Para operação e monitoramento: `fresh`, `pending_writes`, `stale_since`, `last_source_write_at`, últimos `runs` e falhas seguidas |
+| `monthly_commercial_v2`, `monthly_seller_activity_v1` | **O contrato do Hermes, mesmos nomes e colunas.** `UNION ALL` de dois ramos com o mesmo `fresh`, calculado uma vez por consulta. O ramo descartado nem é executado (`never executed` no plano) |
+| `refresh_history_aggregates()` | Atualização manual, só do dono. Exige `READ COMMITTED`, serializa, faz uma instrução só, poda o registro e audita |
+| `refresh_history_aggregates_if_stale()` | Atualização automática (seção 6) |
 
-**O leitor não ganha nada.** `hermes_history_reader` continua só com `SELECT`
-nas duas views do contrato. Não lê retratos, controle, status nem as views
-`*_live`, e não executa a atualização. A guarda usa funções de estatística
-públicas, que não dão acesso à tabela bruta.
+**059 — papel dedicado (opcional).** `hermes_history_refresher`: `NOLOGIN`,
+`NOINHERIT`, só `USAGE` no schema e `EXECUTE` na atualização automática. Não
+lê dado nenhum, não roda a atualização manual e não tem senha.
 
 **O Hermes não muda:**
 
 - mesmos nomes de fonte, colunas, tipos e SQL dos templates;
 - mesmo `statement_timeout` de 5 s;
-- mesmas flags, que continuam desligadas.
+- mesmas flags.
 
-Nada muda no plano de controle (Maestro). A atualização é um passo de
-operação, feito pelo dono depois de cada importação.
+O leitor continua só com `SELECT` nas duas views do contrato, e o Hermes não
+ganha acesso administrativo nenhum. Nada muda no plano de controle (Maestro).
 
-**Fica intacto:**
+**Fica intacto:** V1 comercial, produtos, crediário e Linx.
 
-- V1 comercial e produtos;
-- tabela bruta: sem gatilho, índice ou alteração;
-- crediário e Linx.
+## 6. Atualização automática (desenho)
 
-## 5. Por que o retrato nunca responde desatualizado
+`refresh_history_aggregates_if_stale()` devolve `status` e `detail`:
 
-O retrato só é usado enquanto quatro condições valem ao mesmo tempo:
-
-1. **Nenhuma escrita na fonte.** A linha de controle guarda o `relfilenode` da
-   tabela bruta e os contadores acumulados de inserções, atualizações e
-   remoções (`pg_stat_get_tuples_*`). Qualquer escrita muda um deles:
-   - `INSERT`, `UPDATE` e `DELETE`, inclusive desfeitos;
-   - `COPY`;
-   - `TRUNCATE` e reescritas, que mudam o `relfilenode`.
-
-   Um reset das estatísticas também muda os contadores. Na dúvida, a resposta
-   é ao vivo.
-2. **`track_counts` ligado.** Sem contadores não há como saber. A guarda,
-   a migration e a atualização recusam.
-3. **Calendário.** 055/056 aceitam datas até `current_date`, a única
-   dependência de tempo delas. Uma venda com data futura entra na view no dia
-   dela, sem nenhuma escrita na fonte. A atualização guarda dois limites:
-   - `last_included_day`: o último dia no retrato;
-   - `next_change_key`: a primeira data posterior a hoje escrita na fonte, em
-     qualquer formato aceito e em qualquer loja (conservador).
-
-   O retrato vale enquanto `last_included_day <= hoje < next_change_key`,
-   com o `current_date` da sessão de quem lê. Isso também cobre um fuso
-   diferente entre quem atualiza e quem lê.
-4. **Retrato coerente.** A atualização:
-   - lê a assinatura da fonte;
-   - numa única instrução, portanto um único retrato da fonte, preenche os dois
-     agregados e calcula `next_change_key`;
-   - lê a assinatura de novo.
-
-   Se mudou, aborta e nada é gravado. Ela exige `READ COMMITTED`, para que a
-   primeira leitura venha antes do retrato dos dados. Uma escrita que caia
-   entre as duas leituras é pega pela segunda ou deixa o retrato
-   desatualizado logo em seguida.
-
-Limites conhecidos, todos no sentido seguro ou de alcance mínimo:
-
-- **Atraso das estatísticas.** Os contadores de uma escrita chegam às
-  estatísticas quando a sessão que escreveu fica ociosa ou termina:
-  normalmente em até 1 s, e no máximo 60 s sob contenção. Nesse intervalo, logo
-  depois de uma importação, o retrato anterior ainda pode responder. A
-  atualização roda depois da importação, não durante.
-- **Escrita desfeita.** Um insert desfeito conta como escrita: o retrato deixa
-  de valer sem necessidade, e a resposta passa a ser ao vivo.
-- **Réplicas de leitura.** As estatísticas são do primário. O Hermes lê o
-  primário.
-
-## 6. Operação
-
-| Situação | O Hermes recebe |
+| Requisito | Como |
 | --- | --- |
-| 057 aplicada, sem atualização ainda | Ao vivo (como antes da 057) |
-| Retrato válido | O retrato, em milissegundos |
-| Importação ou qualquer escrita na fonte | Ao vivo até a próxima atualização: exato e lento. Pode passar dos 5 s, e aí o Hermes falha fechado |
-| Atualização falhou (fonte mudou, tempo da sessão) | Nada gravado. O retrato anterior continua, mas desatualizado, então a resposta é ao vivo |
-| Chegou o dia de uma data futura da fonte | Ao vivo até a próxima atualização |
-| Rollback da 057 | Exatamente as views de 055/056 |
+| Identidade dedicada, privilégio mínimo | 059 (`hermes_history_refresher`). A função é `SECURITY DEFINER`, então o papel precisa só de `EXECUTE` nela |
+| Idempotência | `fresh` quando o retrato está atual, sem escrever nada |
+| Concorrência | `LOCK ... NOWAIT`: `busy` se outra atualização roda |
+| Auditoria | `history_aggregate_refresh_runs`: origem, papel de sessão, início e fim, linhas, assinaturas, erro (código e mensagem, sem dados) |
+| Última importação e atualização | `history_aggregate_status`: `last_source_write_at`, `pending_writes`, `stale_since`, `refreshed_at`, `last_run_*` |
+| Falha | A tentativa é desfeita e o retrato anterior fica. Como está desatualizado, o leitor recebe ao vivo, exato. Devolve `failed` com o código |
+| Nova tentativa controlada | `backoff` de 5, 10, 20, 40 e 60 min. Depois de 5 falhas seguidas, `halted` até uma atualização manual bem-sucedida |
+| Monitoramento | Alertar se `fresh = false` com `stale_since` há mais de 2 h, se `last_run_status = failed`, se `consecutive_failures >= 3` ou se vier `halted` |
+| Segredos | Nenhum no código nem nas migrations |
 
-Depois de cada importação de `softcom_import.cadastro_de_vendas`:
-
-```sql
-SELECT * FROM hermes_history.refresh_history_aggregates();
-SELECT fresh, refreshed_at, commercial_rows, seller_rows FROM hermes_history.history_aggregate_status;
-```
-
-Automatizar a atualização, por exemplo com `pg_cron` ou ao fim do script de
-importação, é uma decisão separada e não faz parte da 057.
+O agendamento exige aprovação própria. As duas opções estão no procedimento
+(G8): `pg_cron` com o papel dedicado, ou o fim do script de importação na VPS,
+com um login dedicado cuja senha fica no cofre de segredos.
 
 ## 7. Provas
 
 - **CI** (`platform/scripts/hermes-business-intelligence-postgres.integration.js`).
-  Roda com papel de migração sem superusuário e privilégios padrão de pior
-  caso em tabelas e funções. Prova:
-  - a recusa da 057 com um papel inesperado, com um leitor de atributos
-    inesperados e com um papel que não é dono;
-  - renomeação com OID, definição e opções preservados;
-  - respostas ao vivo antes da primeira atualização;
-  - retrato idêntico às views ao vivo;
-  - o ramo usado, lido do plano do próprio leitor;
-  - o retrato deixando de valer com insert, update, delete, insert desfeito,
-    reset das estatísticas, `TRUNCATE` com recarga, data futura e retrato à
-    frente do dia de quem lê;
-  - a recusa da atualização fora de `READ COMMITTED`;
-  - a matriz de privilégios completa;
-  - rollback idêntico às views de 055/056, duas vezes, nas fixtures de borda e
-    no histórico largo;
-  - as consultas do Hermes abaixo de 500 ms (de 1 a 4 ms no ensaio).
+  Passou inteira em PostgreSQL 16 (o do CI) e 17.6 (a versão de produção),
+  inclusive com reinício real do banco quando
+  `HERMES_POSTGRES_RESTART_COMMAND` está definido.
 
-  A mesma prova passou inteira no PostgreSQL 16 (o do CI) e no 17.6 (a versão
-  de produção). No 17 as consultas ficaram entre 2 e 6 ms.
+  O ambiente:
+
+  - papel de migração sem superusuário;
+  - privilégios padrão de pior caso em tabelas, sequências e funções;
+  - um papel de importação sem privilégio em `hermes_history`.
+
+  Cada caso é conferido logo depois do evento, **sem espera e sem
+  estatísticas**: atualidade, ramo usado (lido do plano do leitor) e igualdade
+  exata com as views ao vivo. Os casos:
+
+  - **Escritas:**
+    - insert, update, delete e `COPY`;
+    - escrita confirmada com o escritor ainda ocupado (o P0);
+    - `TRUNCATE` com recarga;
+    - modo `replica`.
+  - **Escritas desfeitas:** importação, savepoint e `TRUNCATE`.
+  - **Concorrência:**
+    - escrita em andamento durante a atualização;
+    - escrita entre a leitura final e o `COMMIT` da atualização;
+    - importações concorrentes, que não se bloqueiam.
+  - **Estatísticas:** reset, cache e reinício.
+  - **Mudanças sem DML:**
+    - gatilho desativado, removido e recriado;
+    - função trocada;
+    - `VACUUM FULL`;
+    - registro truncado;
+    - view ao vivo redefinida;
+    - tabela renomeada.
+  - **Calendário:** data futura e retrato à frente do dia de quem lê.
+  - **Atualização automática:**
+    - sem efeito quando atual;
+    - `busy`;
+    - falha registrada com o retrato mantido;
+    - `backoff`, nova tentativa e `halted`;
+    - papel dedicado limitado a isso.
+  - **Aplicação:**
+    - recusas por papel inesperado, leitor inseguro ou papel sem posse;
+    - rollback exato 058 → 057, duas vezes, nas fixtures e no histórico largo.
+  - **Desempenho:** consultas do Hermes com o retrato entre 1 e 7 ms, e a guarda entre 1 e 2 ms.
 - **Teste estático** (`test/hermes-business-intelligence-sources.test.js`):
-  - 055 e 056 com o sha256 aplicado em produção, que não pode mudar;
-  - a 057 só renomeia as views de 055/056, sem gatilho, índice, `SECURITY DEFINER`, timeout nem `work_mem`;
-  - cada view do contrato com os dois ramos e a mesma guarda;
-  - os grants: só o leitor nas duas views do contrato;
-  - verificação antes do `COMMIT`;
-  - rollback restrito aos objetos da 057.
-- **Ensaio do procedimento:** todo o SQL de
-  `HERMES_BI_AGGREGATES_PRODUCTION_APPLICATION.md`, na ordem, inclusive o
-  rollback e a reaplicação. Também uma atualização interrompida por uma
-  escrita concorrente, que abortou e manteve o retrato anterior.
+  - 055 e 056 com o sha256 aplicado em produção;
+  - 057 só com o gatilho na tabela de origem e sem estatísticas;
+  - 058 sem estatísticas, com um único `pg_current_snapshot()` e metadados que nunca são relidos;
+  - 059 só com `EXECUTE` na atualização automática;
+  - grants, verificação antes do `COMMIT`, rollbacks restritos e na ordem;
+  - apêndice do procedimento sem divergência.
+- **Ensaio do procedimento**, na massa no formato da produção: G0–G9 na ordem,
+  sem nenhum erro (números no procedimento, seção 12).
+- **Prova negativa do P0** em PostgreSQL 16 e 17.6: `f174dab` respondia com o
+  retrato desatualizado, e esta versão responde ao vivo, exato.
 
-## 8. Histórico: a 057 anterior da PR #589
+## 8. Histórico
 
-A primeira versão da PR #589 trocava só o corpo da view de vendedores, com um
-dicionário de datas e `INNER JOIN`. Em produção, uma amostra mediu 4,94 s
-contra mais de 5 s da 056, sem margem. A auditoria de 02/12 corrigiu três
-pontos dela:
+1. **057 original da PR #589.** Otimizava só a view de vendedores. Uma amostra
+   em produção mediu 4,94 s contra mais de 5 s, e o ganho foi de 15–30%
+   (alternativa B).
+2. **`f174dab`.** Agregados persistentes com guarda por estatísticas. O
+   desenho foi aprovado, mas tinha o P0 da seção 4.
+3. **Esta versão.** Os mesmos agregados, com a guarda transacional (057), os
+   agregados (058) e a automação com papel dedicado (059).
 
-- `security_barrier` apagado pelo `CREATE OR REPLACE`;
-- laço aninhado acima de 60 s em consultas filtradas;
-- massa sintética irreal.
+O histórico da PR guarda as versões anteriores (commits `8bb60a1`, `85887d3` e
+`f174dab`).
 
-A equivalência com a 056 foi provada. Ela foi substituída por esta 057 por três
-motivos:
+## 9. Pendências fora destas migrations
 
-- reescrever o corpo da view não alcança 2,5 s (alternativa B);
-- com os retratos, a view ao vivo só responde quando o retrato está
-  desatualizado;
-- manter as views de 055/056 como aplicadas e reconciliadas em produção é mais
-  seguro que introduzir uma segunda formulação.
-
-O histórico da PR guarda a versão anterior (commits `8bb60a1` e `85887d3`).
-
-## 9. Pendências fora da 057
-
+- Aprovação humana da alteração estrutural na tabela de origem (057).
 - Medir em produção, pelo procedimento, o custo real da atualização e o B1p
-  (a view de produtos da V1).
-- Decidir quem roda a atualização depois de cada importação, e se ela será
-  automatizada.
+  (view de produtos da V1). Se o B1p impedir a aprovação da cobertura
+  completa, tratar a cobertura de produtos numa frente própria.
+- Aprovar e escolher o agendamento da atualização automática (059 e G8).
 - A ativação da V2 e dos vendedores, sempre com aprovação específica.

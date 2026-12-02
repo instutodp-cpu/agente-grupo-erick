@@ -1,72 +1,100 @@
 # CHANGELOG.md
 
-## 2026-12-02 — Agregados persistentes da V2 comercial e de vendedores (migration 057, PR #589)
+## 2026-12-02 — Agregados persistentes com guarda transacional (migrations 057–059, PR #589)
 
-Contexto: 055/056 aplicadas em produção. Segurança, ACL, isolamento, V1 e
-reconciliação aprovados, mas o benchmark reprovou: B1–B9 entre 3,9 e 8,4 s, com
-spill para disco.
+Contexto:
+
+- 055/056 aplicadas em produção. Segurança, ACL, isolamento, V1 e
+  reconciliação aprovados, mas o benchmark reprovou: B1–B9 entre 3,9 e 8,4 s,
+  com spill para disco.
+- A primeira versão dos agregados (`f174dab`) decidia a atualidade por
+  estatísticas. A auditoria apontou o P0: estatísticas são assíncronas, e uma
+  escrita confirmada podia ficar fora do retrato com `fresh = true`.
+  Reproduzido em PostgreSQL 16 e 17.6.
 
 ### Adicionado
 
-- Migration `057_persist_history_aggregates.sql`. **055 e 056 não mudam:**
-  - as views aplicadas são renomeadas para `*_live`, com o mesmo OID,
-    definição e opções;
-  - o contrato do Hermes (`monthly_commercial_v2` e
-    `monthly_seller_activity_v1`, mesmos nomes e colunas) responde com
-    retratos persistidos enquanto uma guarda de atualidade prova que eles
-    coincidem com a fonte, e com as views ao vivo caso contrário;
-  - atualização `refresh_history_aggregates()` numa transação, com uma única
-    leitura da fonte, só pelo dono;
-  - RLS nas tabelas novas, `security_barrier` em todas as views, e o leitor só
-    com `SELECT` nas duas views do contrato;
-  - verificação antes do `COMMIT`.
-- Rollback `rollback/057_restore_live_history_views.sql`: restaura exatamente
-  as views de 055/056 (mesmos OIDs, definições, opções e ACL).
+- **`057_track_sales_source_versions.sql` — altera a tabela de origem e exige
+  aprovação humana.** Um gatilho por instrução (`AFTER INSERT/UPDATE/DELETE/TRUNCATE`,
+  `ENABLE ALWAYS`) em `softcom_import.cadastro_de_vendas` grava, na mesma
+  transação da escrita, o id da transação em `hermes_history.source_change_log`.
+  - A função é `SECURITY DEFINER`, com `search_path` fixo, sem argumentos e sem
+    `EXECUTE` para ninguém.
+  - Importações concorrentes não se bloqueiam, e uma importação desfeita não
+    deixa registro.
+- **`058_persist_history_aggregates.sql`.**
+  - **055 e 056 não mudam:** as views são renomeadas para `*_live`.
+  - O contrato do Hermes (mesmos nomes e colunas) responde com retratos
+    persistidos enquanto a guarda prova por MVCC que nenhuma escrita
+    confirmada ficou de fora do snapshot da leitura (`pg_visible_in_snapshot`).
+  - A guarda também exige catálogo idêntico (gatilho `ALWAYS`, função,
+    registro, tabela de origem e views ao vivo, pelo `xmin`) e os limites de
+    calendário.
+  - Caso contrário, responde com as views ao vivo.
+  - A atualização lê dados, snapshot e catálogo numa única instrução e grava
+    só esses valores.
+  - Auditoria em `history_aggregate_refresh_runs` e status para monitoramento.
+  - Atualização automática `refresh_history_aggregates_if_stale()`:
+    idempotente, `busy`, falha registrada com o retrato mantido, `backoff` e
+    `halted`.
+- **`059_create_history_refresher_role.sql` (opcional):** papel dedicado
+  `hermes_history_refresher`, `NOLOGIN`, só com `EXECUTE` na atualização
+  automática.
+- Rollbacks de 059, 058 e 057, que recusam rodar fora de ordem.
+- Procedimento `platform/docs/HERMES_BI_AGGREGATES_PRODUCTION_APPLICATION.md`:
+  - G0–G9 com C0 (aprovação da alteração estrutural) a C13;
+  - G1e/G4g sobre a tabela de origem;
+  - B0, B1c, B1p e B2–B9, com investigação de B1p;
+  - desenho da automação.
+
+  Ensaiado na ordem, sem erros, na massa no formato da produção.
 - `platform/docs/HERMES_BI_PERSISTENT_AGGREGATES.md`: diagnóstico,
-  alternativas medidas e desenho. O diagnóstico:
-  - materialização intermediária com spill;
-  - leitura repetida e recálculo da view inteira a cada pergunta;
-  - ordenação externa de 440 mil linhas.
-- `platform/docs/HERMES_BI_AGGREGATES_PRODUCTION_APPLICATION.md`: procedimento
-  para a frente do ChatGPT. Cobre pré-validação, aplicação, primeira
-  atualização, permissões, preservação da V1, reconciliação exata, benchmark
-  real B1–B9 (mais B1c, B1p e B0), aceite C1–C12, operação e rollback. Todo o
-  SQL foi ensaiado, na ordem, numa massa no formato da produção.
+  alternativas, o P0, a avaliação pedida pela auditoria e o desenho.
 
 ### Medido (ensaio no formato da produção)
 
-- B2–B6 de 1,1–1,4 s para 0,4–0,7 ms, e B7–B9 de 1,3–1,9 s para 3–6 ms.
+- B2–B6 de 1,1–1,4 s para 0,9–1,7 ms, e B7–B9 de 1,3–1,9 s para 3,6–4,5 ms.
+- B0 (guarda) em 0,7–1,0 ms.
 - Nenhum bloco temporário.
-- Atualização de cerca de 3,7 s, uma vez por importação.
-- Views otimizadas sem persistência ganharam no máximo 2,5×, insuficiente para
-  2,5 s em produção.
+- Atualização de cerca de 3 s.
+
+### Provado (PostgreSQL 16 e 17.6)
+
+Todos os casos sem espera e sem estatísticas:
+
+- **Escritas:** insert, update, delete e `COPY`; escrita confirmada com o
+  escritor ainda ocupado (o P0); `TRUNCATE` com recarga; modo `replica`.
+- **Escritas desfeitas:** importação, savepoint e `TRUNCATE`.
+- **Concorrência:** escrita durante a atualização; escrita entre a leitura
+  final e o `COMMIT`; importações concorrentes.
+- **Estatísticas:** reset, cache e reinício real do banco.
+- **Mudanças sem DML:** gatilho desativado, removido ou trocado; `VACUUM FULL`;
+  registro truncado; view ao vivo redefinida; tabela renomeada.
+- **Calendário:** datas futuras.
+- **Automação e permissões:** os estados da atualização automática; papel
+  dedicado; matriz de privilégios.
+- **Reconciliação e rollback:** reconciliação exata e rollback exato.
 
 ### Alterado
 
-- A 057 anterior desta PR, que otimizava só a view de vendedores, foi
-  substituída: ganhava 15–30% e não alcançava a meta. A prova SQL do CI cobre
-  agora a 057 nova:
-  - recusa com papel inesperado, em tabelas e funções;
-  - renomeação intacta;
-  - retrato idêntico ao ao vivo;
-  - o ramo usado, lido do plano;
-  - o retrato deixando de valer com insert, update, delete, insert desfeito,
-    reset das estatísticas, `TRUNCATE` e datas futuras;
-  - matriz de privilégios;
-  - rollback exato;
-  - consultas do Hermes abaixo de 500 ms.
-- Teste estático: 055 e 056 fixadas pelo sha256 aplicado em produção (não podem
-  ser reescritas), e apêndice do procedimento sem divergência.
+- A 057 anterior desta PR (só vendedores) e a guarda por estatísticas de
+  `f174dab` foram substituídas.
+- Teste estático:
+  - 055 e 056 presas ao sha256 aplicado em produção;
+  - 057 sem estatísticas;
+  - 058 com um único snapshot e metadados nunca relidos;
+  - 059 limitada à execução da automática.
 - Cobertura documentada: ERICK SPORTS e MAGAZINE começam em 2011-04 e a
   CALCADOS em 2019-07. Corrigido no procedimento de 055/056 (F4e), na fixture
-  de cobertura dos testes e na massa sintética do CI.
+  de cobertura e na massa do CI.
 - Inventário de documentos: 160.
 
 ### Não feito (exige produção ou decisão)
 
-- Aplicar a 057 em produção: pelo procedimento, com as flags desligadas.
-- Decidir quem roda a atualização depois de cada importação e se ela será
-  automatizada.
+- Aprovação humana da alteração estrutural (057) e aplicação pelo
+  procedimento, com as flags desligadas.
+- Aprovação e escolha do agendamento da atualização automática (059, G8).
+- Medir B1p em produção e, se preciso, tratar a cobertura de produtos à parte.
 - Ativar a V2 e os vendedores, com aprovação específica.
 
 
