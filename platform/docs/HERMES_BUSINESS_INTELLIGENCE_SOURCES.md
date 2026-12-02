@@ -273,6 +273,22 @@ A validação desta PR aplicou as migrations no PostgreSQL descartável do CI e 
 
 O cache de cobertura usa um envelope versionado com a configuração allowlisted das fontes e seus cortes. Os testes cobrem ativação V1 → V2, rollback V2 → V1, reinício com a mesma fonte, falha de atualização, leitura desligada e descarte de caches antigos/incompatíveis. Na ausência de uma leitura compatível, permanece somente a cobertura conservadora de base; o histórico ampliado não é liberado pelo cache de outra fonte.
 
+### Agregados persistentes (migration 057)
+
+Com 055/056 aplicadas em produção (02/12/2026), o benchmark real reprovou o
+desempenho: B1–B9 entre 3,9 e 8,4 s, com spill para disco. A 057 mantém
+055/056 exatamente como aplicadas, renomeadas para `*_live`. O contrato do
+Hermes passa a responder com um retrato persistido enquanto ele provadamente
+coincide com a fonte, e com as views ao vivo caso contrário. Mesmos nomes,
+colunas e grants do leitor. Nenhuma mudança no runtime.
+
+- Desenho, diagnóstico e alternativas comparadas:
+  `HERMES_BI_PERSISTENT_AGGREGATES.md`.
+- Aplicação em produção, benchmark real e rollback:
+  `HERMES_BI_AGGREGATES_PRODUCTION_APPLICATION.md`.
+- Depois de cada importação da fonte, o dono roda
+  `SELECT * FROM hermes_history.refresh_history_aggregates();`.
+
 ### Memória e automemória presas à configuração vigente
 
 O runner lê as flags de fonte **uma vez**, no ponto de entrada

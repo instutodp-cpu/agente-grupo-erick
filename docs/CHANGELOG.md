@@ -1,26 +1,73 @@
 # CHANGELOG.md
 
-## 2026-12-02 — Vendedores: candidata 057 corrigida pela auditoria (PR #589)
+## 2026-12-02 — Agregados persistentes da V2 comercial e de vendedores (migration 057, PR #589)
 
-### Corrigido
+Contexto: 055/056 aplicadas em produção. Segurança, ACL, isolamento, V1 e
+reconciliação aprovados, mas o benchmark reprovou: B1–B9 entre 3,9 e 8,4 s, com
+spill para disco.
 
-- 057 e o rollback dela redeclaram `WITH (security_barrier = true)`: o
-  `CREATE OR REPLACE VIEW` apagava a opção da 056 revisada. Os dois terminam
-  com a mesma verificação antes do `COMMIT` da 055/056, e o rollback restaura o
-  corpo e as opções da 056 revisada.
-- Junção da 057 sem filtro seletivo antes do dicionário de datas: uma consulta
-  direta à view filtrada por mês deixava de escolher um laço aninhado (mais de
-  60 s) e cai para ~0,14 s, com resultado idêntico ao da 056.
-- Valor de venda cancelada nunca chega à conversão numérica na 057.
-- Prova SQL: exige `security_barrier` antes e depois da 057 e do rollback;
-  massa sintética com distribuição de vendedores próxima da auditada; a
-  cardinalidade esperada dos rankings é calculada de forma independente.
-- Inventário de documentos atualizado (159).
+### Adicionado
 
-### Pendente (fora desta PR)
+- Migration `057_persist_history_aggregates.sql`. **055 e 056 não mudam:**
+  - as views aplicadas são renomeadas para `*_live`, com o mesmo OID,
+    definição e opções;
+  - o contrato do Hermes (`monthly_commercial_v2` e
+    `monthly_seller_activity_v1`, mesmos nomes e colunas) responde com
+    retratos persistidos enquanto uma guarda de atualidade prova que eles
+    coincidem com a fonte, e com as views ao vivo caso contrário;
+  - atualização `refresh_history_aggregates()` numa transação, com uma única
+    leitura da fonte, só pelo dono;
+  - RLS nas tabelas novas, `security_barrier` em todas as views, e o leitor só
+    com `SELECT` nas duas views do contrato;
+  - verificação antes do `COMMIT`.
+- Rollback `rollback/057_restore_live_history_views.sql`: restaura exatamente
+  as views de 055/056 (mesmos OIDs, definições, opções e ACL).
+- `platform/docs/HERMES_BI_PERSISTENT_AGGREGATES.md`: diagnóstico,
+  alternativas medidas e desenho. O diagnóstico:
+  - materialização intermediária com spill;
+  - leitura repetida e recálculo da view inteira a cada pergunta;
+  - ordenação externa de 440 mil linhas.
+- `platform/docs/HERMES_BI_AGGREGATES_PRODUCTION_APPLICATION.md`: procedimento
+  para a frente do ChatGPT. Cobre pré-validação, aplicação, primeira
+  atualização, permissões, preservação da V1, reconciliação exata, benchmark
+  real B1–B9 (mais B1c, B1p e B0), aceite C1–C12, operação e rollback. Todo o
+  SQL foi ensaiado, na ordem, numa massa no formato da produção.
 
-- Medir em produção, só leitura, as consultas comerciais da V2.
-- Decidir a agregação persistente, em frente autorizada.
+### Medido (ensaio no formato da produção)
+
+- B2–B6 de 1,1–1,4 s para 0,4–0,7 ms, e B7–B9 de 1,3–1,9 s para 3–6 ms.
+- Nenhum bloco temporário.
+- Atualização de cerca de 3,7 s, uma vez por importação.
+- Views otimizadas sem persistência ganharam no máximo 2,5×, insuficiente para
+  2,5 s em produção.
+
+### Alterado
+
+- A 057 anterior desta PR, que otimizava só a view de vendedores, foi
+  substituída: ganhava 15–30% e não alcançava a meta. A prova SQL do CI cobre
+  agora a 057 nova:
+  - recusa com papel inesperado, em tabelas e funções;
+  - renomeação intacta;
+  - retrato idêntico ao ao vivo;
+  - o ramo usado, lido do plano;
+  - o retrato deixando de valer com insert, update, delete, insert desfeito,
+    reset das estatísticas, `TRUNCATE` e datas futuras;
+  - matriz de privilégios;
+  - rollback exato;
+  - consultas do Hermes abaixo de 500 ms.
+- Teste estático: 055 e 056 fixadas pelo sha256 aplicado em produção (não podem
+  ser reescritas), e apêndice do procedimento sem divergência.
+- Cobertura documentada: ERICK SPORTS e MAGAZINE começam em 2011-04 e a
+  CALCADOS em 2019-07. Corrigido no procedimento de 055/056 (F4e), na fixture
+  de cobertura dos testes e na massa sintética do CI.
+- Inventário de documentos: 160.
+
+### Não feito (exige produção ou decisão)
+
+- Aplicar a 057 em produção: pelo procedimento, com as flags desligadas.
+- Decidir quem roda a atualização depois de cada importação e se ela será
+  automatizada.
+- Ativar a V2 e os vendedores, com aprovação específica.
 
 
 ## 2026-11-30 — Views V2: SQL revisado e procedimento de aplicação em produção

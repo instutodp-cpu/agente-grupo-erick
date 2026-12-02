@@ -15,13 +15,15 @@ const dir=()=>{const d=fs.mkdtempSync(path.join(os.tmpdir(),'hermes-week4-'));fs
 const update=(id,userId,text)=>({update_id:id,message:{message_id:7,
  chat:{id:userId,type:'private'},from:{id:userId,is_bot:false},text}});
 // Coverage shaped like the real history found by the Supabase audit
-// (softcom_import.cadastro_de_vendas): eight records on 12/04/2011, nothing
-// from 2011-05 to 2019-06, then 08/07/2019 to 08/06/2026. Stores differ:
-// MAGAZINE has no data in 2023-03, VARIEDADES opens mid-February 2021,
-// SPORTS-(DESATIVADO) stops on 15/03/2022.
+// (softcom_import.cadastro_de_vendas): eight records on 12/04/2011 (ERICK
+// SPORTS and MAGAZINE), nothing from 2011-05 to 2019-06, then 08/07/2019 to
+// 08/06/2026 (CALCADOS starts in 2019-07). The other per-store differences
+// below are synthetic, to exercise gaps: MAGAZINE without 2023-03, VARIEDADES
+// opening mid-February 2021, SPORTS-(DESATIVADO) stopping on 15/03/2022.
 const monthList=(from,to)=>{const out=[];for(let i=coverage.index(from);i<=coverage.index(to);i++)out.push(coverage.monthAt(i));return out;};
 function realRows(){
- const rows=[{scope:'commercial',raw_store:'CALCADOS',month:'2011-04',last_day:'2011-04-12'}];
+ const rows=[{scope:'commercial',raw_store:'ERICK SPORTS',month:'2011-04',last_day:'2011-04-12'},
+  {scope:'commercial',raw_store:'MAGAZINE',month:'2011-04',last_day:'2011-04-12'}];
  const add=(store,from,to,lastOf=m=>m==='2026-06'?'2026-06-08':coverage.monthEnd(m),skip=[])=>{
   for(const m of monthList(from,to))if(!skip.includes(m))rows.push({scope:'commercial',raw_store:store,month:m,last_day:lastOf(m)});
  };
@@ -45,7 +47,8 @@ test('coverage keeps the months really held, with gaps, per store and for the gr
  assert.deepEqual(real.commercial.runs.map(r=>[r.first,r.last,r.last_day]),
   [['2011-04','2011-04','2011-04-12'],['2019-07','2026-06','2026-06-08']]);
  assert.deepEqual(real.commercial.stores.MAGAZINE.map(r=>[r.first,r.last]),
-  [['2019-07','2023-02'],['2023-04','2026-06']]);
+  [['2011-04','2011-04'],['2019-07','2023-02'],['2023-04','2026-06']]);
+ assert.deepEqual(real.commercial.stores.CALCADOS.map(r=>[r.first,r.last]),[['2019-07','2026-06']]);
  assert.deepEqual(real.commercial.stores['SPORTS-(DESATIVADO)'].map(r=>[r.first,r.last,r.last_day]),
   [['2019-07','2022-03','2022-03-15']]);
  // Stored and read back: re-validated, read time kept.

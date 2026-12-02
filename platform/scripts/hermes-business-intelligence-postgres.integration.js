@@ -61,48 +61,203 @@ const asRole=async(pool,role,work)=>{
  }finally{client.release()}
 };
 
-const SELLER_OPTIMIZATION='057_optimize_monthly_seller_activity_v1.sql';
-const SELLER_ROLLBACK='rollback/057_restore_monthly_seller_activity_v1.sql';
-async function verifySellerOptimization(pool,label){
- const apply=name=>setRole(pool,'hermes_migration_runner',c=>c.query(migration(name)));
- // Always compare to the committed 056 definition, not to a previous optimized run.
- await apply(SELLER_ROLLBACK);
- const rows=async()=> (await pool.query(
-  'SELECT * FROM hermes_history.monthly_seller_activity_v1 ORDER BY month,raw_store,seller_code')).rows;
- const definition=async()=> (await pool.query(
-  "SELECT pg_get_viewdef('hermes_history.monthly_seller_activity_v1'::regclass,true) AS sql")).rows[0].sql;
- const metadata=async()=> (await pool.query(`SELECT c.oid,c.relowner,c.relacl::text,c.reloptions
-  FROM pg_class c WHERE c.oid='hermes_history.monthly_seller_activity_v1'::regclass`)).rows;
- const before=await rows(),oldDefinition=await definition(),identity=await metadata();
- // Not vacuous: the 056 definition carries security_barrier, which 057 and its
- // rollback must re-declare (CREATE OR REPLACE replaces the view options).
- assert.deepEqual(identity[0].reloptions,['security_barrier=true'],label+' 056 options');
- const v1=await pool.query("SELECT pg_get_viewdef('hermes_history.monthly_commercial_2025_2026_v1'::regclass,true) AS sql");
- await setRole(pool,'hermes_migration_runner',c=>c.query(
-  'CREATE VIEW hermes_history.seller_dependency_probe AS SELECT * FROM hermes_history.monthly_seller_activity_v1'));
- for(const name of [SELLER_OPTIMIZATION,SELLER_OPTIMIZATION,SELLER_ROLLBACK,SELLER_OPTIMIZATION]){
-  await apply(name);
-  assert.deepEqual(await rows(),before,label+' full old/new/rollback equivalence');
-  assert.deepEqual(await metadata(),identity,label+' view OID/owner/grants/options preserved');
-  assert.deepEqual((await pool.query("SELECT pg_get_viewdef('hermes_history.monthly_commercial_2025_2026_v1'::regclass,true) AS sql")).rows,v1.rows);
-  assert.equal((await pool.query('SELECT count(*)::int AS n FROM hermes_history.seller_dependency_probe')).rows[0].n,before.length);
-  if(name===SELLER_ROLLBACK)assert.equal(await definition(),oldDefinition);
+const PERSIST='057_persist_history_aggregates.sql';
+const PERSIST_ROLLBACK='rollback/057_restore_live_history_views.sql';
+const AGGREGATES=[
+ ['hermes_history.monthly_commercial_v2','month,raw_store'],
+ ['hermes_history.monthly_seller_activity_v1','month,raw_store,seller_code']
+];
+const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+const applyAsRunner=(pool,name)=>setRole(pool,'hermes_migration_runner',c=>c.query(migration(name)));
+const rowsOf=async(pool,relation,order)=>(await pool.query('SELECT * FROM '+relation+' ORDER BY '+order)).rows;
+// The two contract views plus the renamed 055/056 views, by name.
+const identity=async pool=>(await pool.query(`SELECT c.relname,c.oid::int AS oid,c.relowner::int AS owner,
+  c.reloptions::text AS options,c.relacl::text AS acl,pg_get_viewdef(c.oid,true) AS definition
+  FROM pg_class c WHERE c.relnamespace='hermes_history'::regnamespace AND c.relkind='v'
+   AND c.relname IN ('monthly_commercial_v2','monthly_seller_activity_v1',
+    'monthly_commercial_v2_live','monthly_seller_activity_v1_live') ORDER BY 1`)).rows;
+const freshness=async pool=>(await pool.query(
+ 'SELECT fresh FROM hermes_history.history_aggregate_status')).rows[0]?.fresh??null;
+const refresh=async pool=>(await setRole(pool,'hermes_migration_runner',
+ c=>c.query('SELECT * FROM hermes_history.refresh_history_aggregates()'))).rows[0];
+// A write from another session reaches the statistics when that session goes
+// idle; force it, then wait (bounded) for the guard to see it.
+async function writeSource(pool,sql){
+ const client=await pool.connect();
+ try{await client.query(sql);await client.query('SELECT pg_stat_force_next_flush()')}
+ finally{client.release()}
+}
+async function expectFresh(pool,expected,label){
+ for(let i=0;i<100&&await freshness(pool)!==expected;i++)await sleep(100);
+ assert.equal(await freshness(pool),expected,label+' freshness');
+}
+// The contract views give exactly the rows of the applied 055/056 views,
+// whichever branch answers.
+async function sameAsLive(pool,label){
+ for(const [view,order] of AGGREGATES){
+  assert.deepEqual(await rowsOf(pool,view,order),await rowsOf(pool,view+'_live',order),label+' '+view+' = live');
  }
- await pool.query('DROP VIEW hermes_history.seller_dependency_probe');
- const acl=await pool.query(`SELECT x.grantee,x.privilege_type FROM pg_class c
-  CROSS JOIN LATERAL aclexplode(c.relacl) x
-  WHERE c.oid='hermes_history.monthly_seller_activity_v1'::regclass AND x.grantee=0`);
- assert.equal(acl.rows.length,0,'PUBLIC has no explicit grant');
- await asRole(pool,'hermes_history_reader',c=>c.query('SELECT * FROM hermes_history.monthly_seller_activity_v1 LIMIT 1'));
- for(const role of ['anon','authenticated']){
-  await assert.rejects(asRole(pool,role,c=>c.query(
-   'SELECT * FROM hermes_history.monthly_seller_activity_v1 LIMIT 1')),e=>e.code==='42501');
+}
+// Which branch answered, from the reader's own plan: the other one never ran.
+async function answeredBy(pool,branch,label){
+ for(const [view] of AGGREGATES){
+  const plan=(await asRole(pool,'hermes_history_reader',c=>c.query(
+   'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT * FROM '+view))).rows.map(r=>r['QUERY PLAN']).join('\n');
+  const snapshot=/Seq Scan on \S+_snapshot \(never executed\)/.test(plan);
+  const live=/Seq Scan on cadastro_de_vendas \(never executed\)/.test(plan);
+  assert.deepEqual({snapshot,live},branch==='snapshot'?{snapshot:false,live:true}:{snapshot:true,live:false},
+   label+' '+view+' answered by '+branch);
  }
- for(const role of ['hermes_history_reader','anon','authenticated']){
-  await assert.rejects(asRole(pool,role,c=>c.query(
-   'SELECT * FROM softcom_import.cadastro_de_vendas LIMIT 1')),e=>e.code==='42501');
+}
+async function verifyPrivileges(pool){
+ const relations=await pool.query(`SELECT c.relname,c.relkind::text AS kind,c.reloptions::text AS options,c.relrowsecurity AS rls,
+   (SELECT array_agg(DISTINCT coalesce(r.rolname::text,'PUBLIC') ORDER BY coalesce(r.rolname::text,'PUBLIC'))
+    FROM aclexplode(c.relacl) a LEFT JOIN pg_roles r ON r.oid=a.grantee) AS grantees
+   FROM pg_class c WHERE c.relnamespace='hermes_history'::regnamespace AND c.relkind IN ('r','v')
+    AND c.relname<>'monthly_commercial_2025_2026_v1' ORDER BY 1`);
+ const owner=['hermes_migration_runner'],shared=['hermes_history_reader','hermes_migration_runner'];
+ assert.deepEqual(relations.rows,[
+  {relname:'history_aggregate_refresh',kind:'r',options:null,rls:true,grantees:owner},
+  {relname:'history_aggregate_status',kind:'v',options:'{security_barrier=true}',rls:false,grantees:owner},
+  {relname:'monthly_commercial_v2',kind:'v',options:'{security_barrier=true}',rls:false,grantees:shared},
+  {relname:'monthly_commercial_v2_live',kind:'v',options:'{security_barrier=true}',rls:false,grantees:owner},
+  {relname:'monthly_commercial_v2_snapshot',kind:'r',options:null,rls:true,grantees:owner},
+  {relname:'monthly_seller_activity_v1',kind:'v',options:'{security_barrier=true}',rls:false,grantees:shared},
+  {relname:'monthly_seller_activity_v1_live',kind:'v',options:'{security_barrier=true}',rls:false,grantees:owner},
+  {relname:'monthly_seller_activity_v1_snapshot',kind:'r',options:null,rls:true,grantees:owner}
+ ]);
+ const fn=(await pool.query(`SELECT p.proacl::text AS acl FROM pg_proc p
+  WHERE p.oid='hermes_history.refresh_history_aggregates()'::regprocedure`)).rows[0];
+ assert.equal(fn.acl,'{hermes_migration_runner=X/hermes_migration_runner}','refresh executable by the owner only');
+ const contract=AGGREGATES.map(([view])=>view);
+ const privateObjects=['hermes_history.monthly_commercial_v2_live','hermes_history.monthly_seller_activity_v1_live',
+  'hermes_history.monthly_commercial_v2_snapshot','hermes_history.monthly_seller_activity_v1_snapshot',
+  'hermes_history.history_aggregate_refresh','hermes_history.history_aggregate_status','softcom_import.cadastro_de_vendas'];
+ for(const role of ['hermes_history_reader','anon','authenticated','service_role']){
+  for(const relation of [...contract,...privateObjects]){
+   const can=(await pool.query(`SELECT has_table_privilege($1,$2,'SELECT') AS s,has_table_privilege($1,$2,'INSERT') AS i,
+     has_table_privilege($1,$2,'UPDATE') AS u,has_table_privilege($1,$2,'DELETE') AS d`,[role,relation])).rows[0];
+   assert.deepEqual(can,{s:role==='hermes_history_reader'&&contract.includes(relation),i:false,u:false,d:false},role+' '+relation);
+  }
+  assert.equal((await pool.query(`SELECT has_function_privilege($1,'hermes_history.refresh_history_aggregates()','EXECUTE') AS x`,
+   [role])).rows[0].x,false,role+' cannot refresh');
  }
- console.log('Hermes seller optimization '+label+': exact equivalence, rollback, dependency, owner and ACL PASS ('+before.length+' aggregates)');
+ // Effective, not only catalog: the reader reads the contract and nothing else.
+ for(const view of contract)await asRole(pool,'hermes_history_reader',c=>c.query('SELECT * FROM '+view+' LIMIT 1'));
+ for(const relation of privateObjects){
+  await assert.rejects(asRole(pool,'hermes_history_reader',c=>c.query('SELECT 1 FROM '+relation+' LIMIT 1')),
+   e=>e.code==='42501',relation);
+ }
+ await assert.rejects(asRole(pool,'hermes_history_reader',
+  c=>c.query('SELECT * FROM hermes_history.refresh_history_aggregates()')),e=>e.code==='42501');
+ for(const role of ['anon','authenticated','service_role']){
+  for(const view of contract){
+   await assert.rejects(asRole(pool,role,c=>c.query('SELECT 1 FROM '+view+' LIMIT 1')),e=>e.code==='42501');
+  }
+ }
+}
+
+// 057 on top of the applied 055/056: rename (same OID, definition, options),
+// fallback before the first refresh, exact snapshot, staleness on every kind of
+// write and on the calendar, owner-only refresh, exact rollback.
+async function verifyPersistentAggregates(pool,label){
+ const before=await identity(pool);
+ assert.equal(before.length,2,label+' only the 055/056 views');
+ for(const view of before)assert.equal(view.options,'{security_barrier=true}');
+ const rows={};
+ for(const [view,order] of AGGREGATES)rows[view]=await rowsOf(pool,view,order);
+ const v1=(await pool.query("SELECT pg_get_viewdef('hermes_history.monthly_commercial_2025_2026_v1'::regclass,true) AS sql")).rows;
+ const renamed=async()=>{
+  const now=await identity(pool);
+  for(const old of before){
+   const live=now.find(v=>v.relname===old.relname+'_live');
+   assert.ok(live,label+' '+old.relname+' renamed');
+   assert.deepEqual({oid:live.oid,owner:live.owner,options:live.options,definition:live.definition},
+    {oid:old.oid,owner:old.owner,options:old.options,definition:old.definition},label+' '+old.relname+' kept as applied');
+   // PostgreSQL 17 adds MAINTAIN (m) to the owner's privileges.
+   assert.equal(live.acl.replace('=arwdDxtm/','=arwdDxt/'),'{hermes_migration_runner=arwdDxt/hermes_migration_runner}',
+    label+' live view owner only');
+  }
+ };
+ for(let cycle=0;cycle<2;cycle++){
+  await applyAsRunner(pool,PERSIST);
+  await renamed();
+  assert.equal(await freshness(pool),null,label+' no refresh yet');
+  await answeredBy(pool,'live',label+' before the first refresh');
+  for(const [view,order] of AGGREGATES)assert.deepEqual(await rowsOf(pool,view,order),rows[view],label+' fallback rows');
+  const result=await refresh(pool);
+  assert.equal(result.commercial_rows,rows[AGGREGATES[0][0]].length);
+  assert.equal(result.seller_rows,rows[AGGREGATES[1][0]].length);
+  await expectFresh(pool,true,label+' after refresh');
+  await answeredBy(pool,'snapshot',label+' fresh');
+  for(const [view,order] of AGGREGATES)assert.deepEqual(await rowsOf(pool,view,order),rows[view],label+' snapshot rows');
+  await verifyPrivileges(pool);
+  await assert.rejects(applyAsRunner(pool,PERSIST),/057 já aplicada/);
+  await applyAsRunner(pool,PERSIST_ROLLBACK);
+  assert.deepEqual(await identity(pool),before,label+' rollback restores the 055/056 views exactly');
+  for(const [view,order] of AGGREGATES)assert.deepEqual(await rowsOf(pool,view,order),rows[view],label+' rows after rollback');
+  assert.equal((await pool.query("SELECT to_regclass('hermes_history.history_aggregate_refresh') AS r")).rows[0].r,null);
+  assert.deepEqual((await pool.query("SELECT pg_get_viewdef('hermes_history.monthly_commercial_2025_2026_v1'::regclass,true) AS sql")).rows,v1);
+ }
+ await assert.rejects(applyAsRunner(pool,PERSIST_ROLLBACK),/057 não está aplicada/);
+ await applyAsRunner(pool,PERSIST);
+ await refresh(pool);
+ await expectFresh(pool,true,label+' reapplied');
+ console.log('Hermes BI persistent aggregates '+label+': rename, fallback, exact snapshot, privileges and exact rollback PASS ('+
+  rows[AGGREGATES[0][0]].length+' commercial, '+rows[AGGREGATES[1][0]].length+' seller aggregates)');
+}
+// Any write to the source, a statistics reset or another day turns the
+// snapshot off until the next refresh; the answer is then the live one.
+async function verifyStaleness(pool){
+ const stale=async(label,write)=>{
+  await write();
+  await expectFresh(pool,false,label);
+  await answeredBy(pool,'live',label);
+  await sameAsLive(pool,label);
+  await refresh(pool);
+  await expectFresh(pool,true,label+' refreshed');
+  await answeredBy(pool,'snapshot',label+' refreshed');
+  await sameAsLive(pool,label+' refreshed');
+ };
+ await stale('insert',()=>writeSource(pool,"INSERT INTO softcom_import.cadastro_de_vendas VALUES ('2026-01-22','CALCADOS','7','false','3.00')"));
+ await stale('update',()=>writeSource(pool,"UPDATE softcom_import.cadastro_de_vendas SET valor_pago='4.00' WHERE data_da_venda='2026-01-22'"));
+ await stale('delete',()=>writeSource(pool,"DELETE FROM softcom_import.cadastro_de_vendas WHERE data_da_venda='2026-01-22'"));
+ await stale('aborted insert',()=>writeSource(pool,
+  "DO $w$ BEGIN INSERT INTO softcom_import.cadastro_de_vendas VALUES ('2026-01-23','CALCADOS','7','false','1.00'); RAISE EXCEPTION 'abort'; EXCEPTION WHEN raise_exception THEN NULL; END $w$"));
+ await stale('statistics reset',()=>writeSource(pool,"SELECT pg_stat_reset_single_table_counters('softcom_import.cadastro_de_vendas'::regclass)"));
+ await stale('truncate and reload',()=>writeSource(pool,`BEGIN;
+  CREATE TEMP TABLE keep ON COMMIT DROP AS SELECT * FROM softcom_import.cadastro_de_vendas;
+  TRUNCATE softcom_import.cadastro_de_vendas;
+  INSERT INTO softcom_import.cadastro_de_vendas SELECT * FROM keep;
+  COMMIT;`));
+ // Calendar: a row dated tomorrow is outside today's views and inside
+ // tomorrow's. The refresh records the first such day; reaching it (simulated
+ // by moving the recorded bound) turns the snapshot off.
+ await writeSource(pool,"INSERT INTO softcom_import.cadastro_de_vendas VALUES (to_char(current_date+1,'DD/MM/YYYY'),'MAGAZINE','7','false','5.00')");
+ await expectFresh(pool,false,'future row');
+ const result=await refresh(pool);
+ assert.equal(result.next_change_key,(await pool.query("SELECT to_char(current_date+1,'YYYYMMDD') AS k")).rows[0].k);
+ await expectFresh(pool,true,'future row refreshed');
+ await sameAsLive(pool,'future row refreshed');
+ await pool.query("UPDATE hermes_history.history_aggregate_refresh SET next_change_key=to_char(current_date,'YYYYMMDD')");
+ await expectFresh(pool,false,'the recorded next day arrived');
+ await answeredBy(pool,'live','the recorded next day arrived');
+ await refresh(pool);
+ await pool.query("UPDATE hermes_history.history_aggregate_refresh SET last_included_day=to_char(current_date+1,'YYYY-MM-DD')");
+ await expectFresh(pool,false,'snapshot ahead of the reader day');
+ await answeredBy(pool,'live','snapshot ahead of the reader day');
+ await writeSource(pool,"DELETE FROM softcom_import.cadastro_de_vendas WHERE data_da_venda=to_char(current_date+1,'DD/MM/YYYY')");
+ await refresh(pool);
+ await expectFresh(pool,true,'clean');
+ // The refresh needs READ COMMITTED (its source reading precedes the data
+ // snapshot) and leaves the previous snapshot untouched when it fails.
+ await assert.rejects(setRole(pool,'hermes_migration_runner',async c=>{
+  await c.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
+  try{await c.query('SELECT * FROM hermes_history.refresh_history_aggregates()')}
+  finally{await c.query('ROLLBACK')}
+ }),/READ COMMITTED/);
+ await expectFresh(pool,true,'failed refresh keeps the snapshot');
+ console.log('Hermes BI persistent aggregates staleness: insert, update, delete, aborted insert, statistics reset, truncate, calendar PASS');
 }
 
 async function main(){
@@ -141,6 +296,7 @@ async function main(){
   // (as in production): every NEW relation of the applying role granted to the
   // API roles. The migrations must revoke them from the views they create.
   await pool.query('ALTER DEFAULT PRIVILEGES FOR ROLE hermes_migration_runner GRANT ALL ON TABLES TO anon, authenticated, service_role');
+  await pool.query('ALTER DEFAULT PRIVILEGES FOR ROLE hermes_migration_runner GRANT EXECUTE ON FUNCTIONS TO anon, authenticated, service_role');
   // Fail closed: an unexpected grantee (e.g. from default privileges) aborts
   // the whole migration inside its transaction; nothing is created.
   await pool.query('CREATE ROLE hermes_unexpected_grantee NOLOGIN');
@@ -260,14 +416,30 @@ async function main(){
    INSERT INTO softcom_import.cadastro_de_vendas VALUES
     (current_date::text,'CALCADOS','7','false','2.00'),
     ((current_date+1)::text,'CALCADOS','7','false','2.00');`);
-  await verifySellerOptimization(pool,'edge fixtures');
+  // 057 fails closed before anything changes: an unexpected grantee from the
+  // default privileges (tables or functions), a reader with unexpected
+  // attributes, or a role that does not own the 055/056 views.
+  const untouched=await identity(pool);
+  await pool.query('CREATE ROLE hermes_unexpected_grantee NOLOGIN');
+  for(const objects of ['TABLES','FUNCTIONS']){
+   const privilege=objects==='TABLES'?'SELECT':'EXECUTE';
+   await pool.query(`ALTER DEFAULT PRIVILEGES FOR ROLE hermes_migration_runner GRANT ${privilege} ON ${objects} TO hermes_unexpected_grantee`);
+   try{
+    await assert.rejects(applyAsRunner(pool,PERSIST),/concessão inesperada na ACL/);
+   }finally{
+    await pool.query(`ALTER DEFAULT PRIVILEGES FOR ROLE hermes_migration_runner REVOKE ${privilege} ON ${objects} FROM hermes_unexpected_grantee`);
+   }
+   assert.deepEqual(await identity(pool),untouched,objects+': nothing renamed or created');
+  }
+  await pool.query('DROP ROLE hermes_unexpected_grantee');
   await pool.query('ALTER ROLE hermes_history_reader INHERIT');
   try{
-   await assert.rejects(setRole(pool,'hermes_migration_runner',c=>c.query(migration(SELLER_OPTIMIZATION))),
-    /hermes_history_reader com atributos inesperados/);
+   await assert.rejects(applyAsRunner(pool,PERSIST),/hermes_history_reader com atributos inesperados/);
   }finally{await pool.query('ALTER ROLE hermes_history_reader NOINHERIT')}
-  await assert.rejects(setRole(pool,'anon',c=>c.query(migration(SELLER_OPTIMIZATION))),
-   /seller_view_missing_or_owner_mismatch/);
+  await assert.rejects(setRole(pool,'anon',c=>c.query(migration(PERSIST))),/views 055\/056 ausentes/);
+  assert.deepEqual(await identity(pool),untouched);
+  await verifyPersistentAggregates(pool,'edge fixtures');
+  await verifyStaleness(pool);
 
   // Production-sized synthetic history; no customer or production data.
   // Keep this gate on the actual runtime SQL, not a simplified benchmark.
@@ -283,7 +455,8 @@ SELECT CASE WHEN i%2=0 THEN to_char(d,'YYYY-MM-DD') ELSE to_char(d,'DD/MM/YYYY')
  ((100+(i%10000))/100.0)::numeric(18,2)::text
 FROM generate_series(0,439713) AS g(i)
 CROSS JOIN LATERAL (SELECT (date '2019-07-01'+((i%84)::text||' months')::interval+((i/84%28)::text||' days')::interval)::date AS d) s;
-INSERT INTO softcom_import.cadastro_de_vendas SELECT '2011-04-12','CALCADOS','1','false','10.00' FROM generate_series(1,8);
+-- As audited: the eight 2011 records belong to ERICK SPORTS and MAGAZINE; CALCADOS starts in 2019-07.
+INSERT INTO softcom_import.cadastro_de_vendas SELECT '2011-04-12',CASE WHEN k%2=0 THEN 'ERICK SPORTS' ELSE 'MAGAZINE' END,'1','false','10.00' FROM generate_series(1,8) AS k;
 INSERT INTO softcom_import.cadastro_de_vendas VALUES(NULL,'CALCADOS','1','false','10.00'),('','CALCADOS','1','false','10.00');
 ANALYZE softcom_import.cadastro_de_vendas;`);
 
@@ -298,14 +471,33 @@ ANALYZE softcom_import.cadastro_de_vendas;`);
   await pool.query("SET jit=off");
   console.log('Hermes BI synthetic heap bytes: '+(await pool.query(
    "SELECT pg_relation_size('softcom_import.cadastro_de_vendas')::text AS bytes")).rows[0].bytes);
-  await verifySellerOptimization(pool,'wide full history');
+  // The reload made the snapshot stale: the contract answers from the live
+  // views until the refresh. Then the whole 057 cycle again on the wide data.
+  await expectFresh(pool,false,'wide history loaded');
+  await applyAsRunner(pool,PERSIST_ROLLBACK);
+  await verifyPersistentAggregates(pool,'wide full history');
+  {
+   const started=performance.now();
+   const result=await refresh(pool);
+   console.log('Hermes BI refresh (wide full history): '+Math.round(performance.now()-started)+'ms, '+
+    result.commercial_rows+' commercial and '+result.seller_rows+' seller aggregates, signature '+
+    (result.commercial_signature===result.seller_rollup_signature?'commercial = sellers':'DIVERGENT'));
+   assert.equal(result.commercial_signature,result.seller_rollup_signature,'sellers roll up exactly to the commercial aggregate');
+  }
+  await expectFresh(pool,true,'wide history refreshed');
+  await answeredBy(pool,'snapshot','wide history refreshed');
+  await sameAsLive(pool,'wide history refreshed');
 
   const analyst=require('../services/api/src/runtime/hermes-analyst-templates');
   const sellerTemplates=require('../services/api/src/runtime/hermes-seller-templates');
   const sql=analyst.sqlFor(analyst.sourceConfigFromEnv({
    HERMES_HISTORY_COMMERCIAL_VIEW:'hermes_history.monthly_commercial_v2'
   }));
+  // Hermes' own SQL on the refreshed contract views. Production runs about 2x
+  // slower than this CI runner; 500 ms here keeps the 1 s goal in production.
+  const storeMonths=(await pool.query('SELECT count(*)::int AS n FROM hermes_history.monthly_commercial_v2_live')).rows[0].n;
   const checks=[
+   ['coverage-commercial','SELECT raw_store,month,MAX(last_day) AS last_day FROM hermes_history.monthly_commercial_v2 WHERE month IS NOT NULL GROUP BY raw_store,month',[],storeMonths],
    ['stores',sql.stores,['2025'],6],
    ['period',sql.period,['2025','CALCADOS'],1],
    ['compare',sql.compare,['2024','2025','CALCADOS',['01','02','03','04','05','06','07','08','09','10','11','12']],2],
@@ -333,11 +525,16 @@ ANALYZE softcom_import.cadastro_de_vendas;`);
      assert.equal(independent,rows,name+' synthetic data must fill the ranking (not vacuous)');
     }
     assert.equal(result.rows.length,rows,name+' cardinality');
+    assert.ok(elapsed<500,name+' '+elapsed+'ms on the snapshot');
+    if(name==='coverage-commercial'){
+     console.log('Hermes BI benchmark: '+name+' '+elapsed+'ms / 500ms');
+     return result.rows;
+    }
     for(const row of result.rows){
      assert.equal(BigInt(row.records),BigInt(row.cancelled)+BigInt(row.noncancelled));
      assert.equal(row.source_last_day,'2026-06-28');
     }
-    console.log('Hermes BI benchmark: '+name+' '+elapsed+'ms / 5000ms');
+    console.log('Hermes BI benchmark: '+name+' '+elapsed+'ms / 500ms');
     return result.rows;
    });
   }
