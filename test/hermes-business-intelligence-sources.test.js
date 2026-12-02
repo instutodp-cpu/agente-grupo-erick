@@ -101,6 +101,12 @@ test('isolated migration test exercises malformed data and non-superuser applica
   assert.match(sql,/can_insert/);
   // Worst-case default privileges and the in-transaction ACL check.
   assert.match(sql,/ALTER DEFAULT PRIVILEGES FOR ROLE hermes_migration_runner GRANT ALL ON TABLES TO anon, authenticated, service_role/);
+  assert.match(sql,/ALTER DEFAULT PRIVILEGES FOR ROLE hermes_migration_runner GRANT EXECUTE ON FUNCTIONS TO anon, authenticated, service_role/);
+  // 057: staleness on every kind of write and the snapshot/live branch read from the reader's plan.
+  for(const proof of [/stale\('insert'/,/stale\('update'/,/stale\('delete'/,/stale\('aborted insert'/,
+    /stale\('statistics reset'/,/stale\('truncate and reload'/,/the recorded next day arrived/,/never executed/,
+    /rollback restores the 055\/056 views exactly/,/elapsed<500/])
+   assert.match(sql,proof);
   assert.match(sql,/concessão inesperada na ACL/);
   assert.match(sql,/security_barrier=true/);
 });
@@ -140,6 +146,29 @@ test('the production application runbook carries the exact migration SQL and its
   assert.doesNotMatch(doc,/HERMES_HISTORY_COMMERCIAL_VIEW=hermes_history|SELLER_ENABLED=true/);
 });
 
+test('the 057 production procedure carries the exact SQL and keeps its gates',()=>{
+  const crypto=require('node:crypto');
+  const doc=fs.readFileSync(path.join(__dirname,'..','platform','docs','HERMES_BI_AGGREGATES_PRODUCTION_APPLICATION.md'),'utf8');
+  for(const name of ['057_persist_history_aggregates.sql','rollback/057_restore_live_history_views.sql']){
+    const file=fs.readFileSync(path.join(__dirname,'..','platform','migrations','hermes',name));
+    const sha=crypto.createHash('sha256').update(file).digest('hex');
+    // Appendix is a generated copy: same bytes (trailing newline aside) and the same sha256 quoted twice.
+    assert.ok(doc.includes('```sql\n'+file.toString('utf8').trimEnd()+'\n```'),name+' appendix drifted');
+    assert.ok(doc.includes(name+'` (sha256 `'+sha+'`)'),name+' sha256 not quoted in the appendix');
+    assert.ok(doc.includes('`'+name+'` → `'+sha+'`'),name+' sha256 not quoted in the rules');
+  }
+  for(const gate of [/Fase G0/,/\| C1 \|/,/\| C12 \|/,/2\.500 ms/,/1\.000 ms/,/never executed/,/so_no_retrato = 0/,
+    /fa990013048e6881a524f8c161bcc84b/,/7e199fc5fbf3c1ad18fd2ea3cb7b16a4/,/Flags V2\/vendedores: DESLIGADAS/,/### Rollback \(G9\)/,
+    /mesmas\*\* B1–B9 de `HERMES_BI_V2_PRODUCTION_APPLICATION\.md`/])
+    assert.match(doc,gate);
+  assert.doesNotMatch(doc,/HERMES_HISTORY_COMMERCIAL_VIEW=hermes_history|SELLER_ENABLED=true|SET (LOCAL )?(statement_timeout|work_mem)/);
+  // The 055/056 runbook points to it and orders the rollbacks.
+  const v2=fs.readFileSync(path.join(__dirname,'..','platform','docs','HERMES_BI_V2_PRODUCTION_APPLICATION.md'),'utf8');
+  assert.match(v2,/rodar \*\*antes\*\* o rollback da 057/);
+  assert.match(v2,/ERICK SPORTS e MAGAZINE começam em `2011-04`/);
+  assert.doesNotMatch(v2,/CALCADOS começando em `2011-04`/);
+});
+
 test('every aggregate consumer is bound to the configured source, never to process.env',()=>{
   const memory=require('../platform/services/api/src/runtime/hermes-business-evidence-memory');
   const curator=require('../platform/services/api/src/runtime/hermes-automemory-curator');
@@ -169,4 +198,68 @@ test('every aggregate consumer is bound to the configured source, never to proce
     assert.match(source,/checkSources|compatible|usable|coverage,sources/,file);
     assert.doesNotMatch(source,/process\.env/,file);
   }
+});
+
+test('migrations applied in production are never rewritten',()=>{
+ const crypto=require('node:crypto');
+ // sha256 checked by the production application of 30/11–02/12 (PR #590 procedure).
+ const applied={
+  '055_create_monthly_commercial_v2.sql':'a19cfd46c33edb5fd556c80904c125b9335ae56804937f92e30c9d05dc3aa89e',
+  '056_create_monthly_seller_activity_v1.sql':'1be2f3d5f689b33f3b3d26ee1aa21eeea321e2ec892cb73a1cf8c2be75e119d3'
+ };
+ for(const [name,sha] of Object.entries(applied)){
+  const file=fs.readFileSync(path.join(__dirname,'..','platform','migrations','hermes',name));
+  assert.equal(crypto.createHash('sha256').update(file).digest('hex'),sha,name+' is applied in production: add a new migration instead');
+ }
+});
+
+test('persistent aggregates keep 055/056 as applied and answer from the snapshot only while it is fresh',()=>{
+ const forward=migration('057_persist_history_aggregates.sql');
+ const rollback=migration('rollback/057_restore_live_history_views.sql');
+ // 055/056 are renamed, never redefined; no trigger, index or change on the raw table.
+ assert.match(forward,/ALTER VIEW hermes_history\.monthly_commercial_v2 RENAME TO monthly_commercial_v2_live;/);
+ assert.match(forward,/ALTER VIEW hermes_history\.monthly_seller_activity_v1 RENAME TO monthly_seller_activity_v1_live;/);
+ assert.doesNotMatch(forward,/CREATE OR REPLACE VIEW|DROP VIEW|DROP TABLE|ALTER ROLE|CREATE TRIGGER|CREATE INDEX|ALTER TABLE softcom_import|SECURITY DEFINER|MATERIALIZED VIEW|statement_timeout|work_mem/);
+ for(const view of ['history_aggregate_status','monthly_commercial_v2','monthly_seller_activity_v1'])
+  assert.match(forward,new RegExp('CREATE VIEW hermes_history\\.'+view+' WITH \\(security_barrier = true\\) AS'));
+ // Each contract view: the snapshot branch only while fresh, the live branch otherwise.
+ assert.equal((forward.match(/WHERE \(SELECT fresh FROM freshness\)\nUNION ALL\n/g)||[]).length,2);
+ assert.equal((forward.match(/WHERE NOT \(SELECT fresh FROM freshness\);/g)||[]).length,2);
+ assert.equal((forward.match(/coalesce\(\(SELECT s\.fresh FROM hermes_history\.history_aggregate_status s\), false\)/g)||[]).length,2);
+ // Freshness: any write, truncate/rewrite or statistics reset; and the calendar bounds.
+ for(const signal of ["current_setting('track_counts') = 'on'",'pg_relation_filenode(','pg_stat_get_tuples_inserted(',
+  'pg_stat_get_tuples_updated(','pg_stat_get_tuples_deleted(',"r.last_included_day <= to_char(current_date, 'YYYY-MM-DD')",
+  "to_char(current_date, 'YYYYMMDD') < r.next_change_key"])
+  assert.ok(forward.includes(signal),signal);
+ // Refresh: serialized, READ COMMITTED, source signature read before and after, all or nothing.
+ assert.match(forward,/LOCK TABLE hermes_history\.history_aggregate_refresh IN EXCLUSIVE MODE/);
+ assert.match(forward,/transaction_isolation'\) <> 'read committed'/);
+ assert.equal((forward.match(/PERFORM pg_stat_clear_snapshot\(\);/g)||[]).length,2);
+ assert.match(forward,/a tabela de vendas mudou durante a atualização/);
+ assert.match(forward,/FROM hermes_history\.monthly_commercial_v2_live\n    RETURNING last_day/);
+ assert.match(forward,/FROM hermes_history\.monthly_seller_activity_v1_live\n    RETURNING 1/);
+ // Grants: owner only, except SELECT on the two contract views for the reader.
+ assert.match(forward,/REVOKE ALL ON FUNCTION hermes_history\.refresh_history_aggregates\(\) FROM PUBLIC;/);
+ assert.deepEqual(forward.match(/GRANT [A-Z]+ ON [^;']+/g),
+  ['GRANT SELECT ON hermes_history.monthly_commercial_v2, hermes_history.monthly_seller_activity_v1 TO hermes_history_reader']);
+ for(const table of ['monthly_commercial_v2_snapshot','monthly_seller_activity_v1_snapshot','history_aggregate_refresh'])
+  assert.match(forward,new RegExp('ALTER TABLE hermes_history\\.'+table+' ENABLE ROW LEVEL SECURITY;'));
+ for(const sql of [forward,rollback]){
+  const verify=sql.indexOf('DO $verify$'),commit=sql.lastIndexOf('COMMIT;');
+  assert.ok(verify>0&&verify<commit,'verify before COMMIT');
+  for(const check of [/security_barrier ausente/,/concessão inesperada na ACL/,/acesso à tabela bruta/])
+   assert.match(sql.slice(verify,commit),check);
+  assert.match(sql,/SET LOCAL lock_timeout = '2s';/);
+ }
+ assert.match(forward.slice(forward.indexOf('DO $verify$')),/colunas de % diferentes das da view aplicada/);
+ // Rollback: drops only 057 objects, renames the applied views back, re-grants the reader.
+ assert.match(rollback,/ALTER VIEW hermes_history\.monthly_commercial_v2_live RENAME TO monthly_commercial_v2;/);
+ assert.match(rollback,/ALTER VIEW hermes_history\.monthly_seller_activity_v1_live RENAME TO monthly_seller_activity_v1;/);
+ assert.match(rollback,/GRANT SELECT ON hermes_history\.monthly_commercial_v2, hermes_history\.monthly_seller_activity_v1\n  TO hermes_history_reader;/);
+ assert.doesNotMatch(rollback,/CREATE (OR REPLACE )?VIEW|softcom_import\.cadastro_de_vendas(?! *', 'SELECT')|ALTER ROLE/);
+ assert.deepEqual(rollback.match(/^DROP [^;]+;/gm),[
+  'DROP VIEW hermes_history.monthly_seller_activity_v1;','DROP VIEW hermes_history.monthly_commercial_v2;',
+  'DROP VIEW hermes_history.history_aggregate_status;','DROP FUNCTION hermes_history.refresh_history_aggregates();',
+  'DROP TABLE hermes_history.monthly_seller_activity_v1_snapshot;','DROP TABLE hermes_history.monthly_commercial_v2_snapshot;',
+  'DROP TABLE hermes_history.history_aggregate_refresh;']);
 });

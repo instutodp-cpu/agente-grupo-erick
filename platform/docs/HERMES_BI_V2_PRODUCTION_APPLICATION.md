@@ -22,6 +22,13 @@ Procedimento para a **frente do ChatGPT** executar no Supabase de produção
 
 As views novas ficam inertes até uma aprovação específica de ativação: o Hermes continua lendo só a V1.
 
+> **Situação (02/12/2026):** 055 e 056 **aplicadas em produção** por este
+> procedimento, com sha256 conferido. A1–A10 aprovados; **A11 e A12 reprovados**
+> (B1–B9 entre 3,9 e 8,4 s). A continuação é a migration 057 (agregados
+> persistentes), pelo procedimento `HERMES_BI_AGGREGATES_PRODUCTION_APPLICATION.md`.
+> Com a 057 aplicada, o rollback da seção 8 só pode rodar **depois** do rollback
+> da 057.
+
 Todo o SQL abaixo foi executado, na mesma ordem, num PostgreSQL descartável que
 reproduz os papéis do Supabase:
 
@@ -520,7 +527,7 @@ FROM hermes_history.monthly_commercial_v2 GROUP BY 1 ORDER BY 1;
 
 Esperado, conforme a auditoria:
 
-- seis lojas, com a CALCADOS começando em `2011-04`;
+- seis lojas; ERICK SPORTS e MAGAZINE começam em `2011-04` (os oito registros de 12/04/2011) e a CALCADOS em `2019-07` (confirmado na aplicação de 02/12);
 - `SPORTS-(DESATIVADO)` com `ultimo_dia = 2026-06-02`;
 - VARIEDADES sem dados em 12/2024 e 01/2025, então `meses_com_dados` dela é menor.
 
@@ -629,6 +636,8 @@ O benchmark não aciona rollback: as views ficam inertes enquanto as flags estiv
 - **A10 e A12:** condições adicionais para ativar os vendedores.
 
 ## 8. Rollback
+
+Se a 057 estiver aplicada (existe `hermes_history.monthly_commercial_v2_live`), rodar **antes** o rollback da 057 (`rollback/057_restore_live_history_views.sql`, procedimento `HERMES_BI_AGGREGATES_PRODUCTION_APPLICATION.md`); o SQL abaixo, sozinho, apagaria só as views do contrato.
 
 Acionar **imediatamente** se A4, A5, A6, A7 ou A8 reprovarem depois da aplicação. Se A9 ou A10 reprovarem, reportar antes; a decisão é humana. As flags estão desligadas, então o Hermes não depende das views novas.
 
