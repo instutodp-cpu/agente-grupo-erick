@@ -24,10 +24,10 @@ As views novas ficam inertes até uma aprovação específica de ativação: o H
 
 > **Situação (02/12/2026):** 055 e 056 **aplicadas em produção** por este
 > procedimento, com sha256 conferido. A1–A10 aprovados; **A11 e A12 reprovados**
-> (B1–B9 entre 3,9 e 8,4 s). A continuação é a migration 057 (agregados
-> persistentes), pelo procedimento `HERMES_BI_AGGREGATES_PRODUCTION_APPLICATION.md`.
-> Com a 057 aplicada, o rollback da seção 8 só pode rodar **depois** do rollback
-> da 057.
+> (B1–B9 entre 3,9 e 8,4 s). A continuação são as migrations 057–059 (registro
+> transacional de escritas e agregados persistentes), pelo procedimento
+> `HERMES_BI_AGGREGATES_PRODUCTION_APPLICATION.md`. Com elas aplicadas, o rollback
+> da seção 8 só pode rodar **depois** dos rollbacks de 059, 058 e 057.
 
 Todo o SQL abaixo foi executado, na mesma ordem, num PostgreSQL descartável que
 reproduz os papéis do Supabase:
@@ -637,7 +637,7 @@ O benchmark não aciona rollback: as views ficam inertes enquanto as flags estiv
 
 ## 8. Rollback
 
-Se a 057 estiver aplicada (existe `hermes_history.monthly_commercial_v2_live`), rodar **antes** o rollback da 057 (`rollback/057_restore_live_history_views.sql`, procedimento `HERMES_BI_AGGREGATES_PRODUCTION_APPLICATION.md`); o SQL abaixo, sozinho, apagaria só as views do contrato.
+Se 057–059 estiverem aplicadas (existe `hermes_history.source_change_log` ou `hermes_history.monthly_commercial_v2_live`), rodar **antes** os rollbacks de 059, 058 e 057, nessa ordem (procedimento `HERMES_BI_AGGREGATES_PRODUCTION_APPLICATION.md`, G9). O SQL abaixo, sozinho, apagaria só as views do contrato.
 
 Acionar **imediatamente** se A4, A5, A6, A7 ou A8 reprovarem depois da aplicação. Se A9 ou A10 reprovarem, reportar antes; a decisão é humana. As flags estão desligadas, então o Hermes não depende das views novas.
 

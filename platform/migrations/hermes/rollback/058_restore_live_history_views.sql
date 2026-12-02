@@ -1,8 +1,10 @@
--- Rollback of 057_persist_history_aggregates.sql (manual, reviewed).
+-- Rollback of 058_persist_history_aggregates.sql (manual, reviewed).
 -- Drops the snapshot objects and renames the *_live views back: the Hermes
 -- contract views are again exactly the ones applied by 055/056 (same OIDs,
 -- definitions, options and owner), with SELECT for hermes_history_reader.
--- Nothing in the raw table, V1 objects, flags or runtime is touched.
+-- Run the rollback of 059 first, if it was applied. 057 (the write record)
+-- stays; its own rollback comes after this one. Nothing in the raw table,
+-- V1 objects, flags or runtime is touched.
 BEGIN;
 SET LOCAL lock_timeout = '2s';
 
@@ -13,7 +15,12 @@ BEGIN
         AND c.relname IN ('monthly_commercial_v2_live', 'monthly_seller_activity_v1_live')
         AND c.relkind = 'v'
         AND c.relowner = (SELECT oid FROM pg_roles WHERE rolname = current_user)) <> 2 THEN
-    RAISE EXCEPTION 'views *_live ausentes ou com outro dono: 057 não está aplicada';
+    RAISE EXCEPTION 'views *_live ausentes ou com outro dono: 058 não está aplicada';
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_proc p, aclexplode(p.proacl) a
+             WHERE p.oid = to_regprocedure('hermes_history.refresh_history_aggregates_if_stale()')
+               AND a.grantee <> p.proowner) THEN
+    RAISE EXCEPTION 'a atualização automática tem concessões (059): rodar antes o rollback da 059';
   END IF;
 END
 $guard$;
@@ -21,7 +28,10 @@ $guard$;
 DROP VIEW hermes_history.monthly_seller_activity_v1;
 DROP VIEW hermes_history.monthly_commercial_v2;
 DROP VIEW hermes_history.history_aggregate_status;
-DROP FUNCTION hermes_history.refresh_history_aggregates();
+DROP VIEW hermes_history.history_aggregate_freshness;
+DROP FUNCTION hermes_history.refresh_history_aggregates_if_stale();
+DROP FUNCTION hermes_history.refresh_history_aggregates(text);
+DROP TABLE hermes_history.history_aggregate_refresh_runs;
 DROP TABLE hermes_history.monthly_seller_activity_v1_snapshot;
 DROP TABLE hermes_history.monthly_commercial_v2_snapshot;
 DROP TABLE hermes_history.history_aggregate_refresh;
