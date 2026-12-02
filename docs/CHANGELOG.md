@@ -1,5 +1,28 @@
 # CHANGELOG.md
 
+## 2026-12-02 — Vendedores: candidata 057 corrigida pela auditoria (PR #589)
+
+### Corrigido
+
+- 057 e o rollback dela redeclaram `WITH (security_barrier = true)`: o
+  `CREATE OR REPLACE VIEW` apagava a opção da 056 revisada. Os dois terminam
+  com a mesma verificação antes do `COMMIT` da 055/056, e o rollback restaura o
+  corpo e as opções da 056 revisada.
+- Junção da 057 sem filtro seletivo antes do dicionário de datas: uma consulta
+  direta à view filtrada por mês deixava de escolher um laço aninhado (mais de
+  60 s) e cai para ~0,14 s, com resultado idêntico ao da 056.
+- Valor de venda cancelada nunca chega à conversão numérica na 057.
+- Prova SQL: exige `security_barrier` antes e depois da 057 e do rollback;
+  massa sintética com distribuição de vendedores próxima da auditada; a
+  cardinalidade esperada dos rankings é calculada de forma independente.
+- Inventário de documentos atualizado (159).
+
+### Pendente (fora desta PR)
+
+- Medir em produção, só leitura, as consultas comerciais da V2.
+- Decidir a agregação persistente, em frente autorizada.
+
+
 ## 2026-11-30 — Views V2: SQL revisado e procedimento de aplicação em produção
 
 ### Alterado

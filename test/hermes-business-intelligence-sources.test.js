@@ -175,16 +175,31 @@ test('seller performance follow-up is additive and has a definition-only rollbac
  const forward=migration('057_optimize_monthly_seller_activity_v1.sql');
  const rollback=migration('rollback/057_restore_monthly_seller_activity_v1.sql');
  for(const sql of [forward,rollback]){
-  assert.match(sql,/CREATE OR REPLACE VIEW hermes_history\.monthly_seller_activity_v1 AS/);
+  // CREATE OR REPLACE replaces the view options: security_barrier is re-declared,
+  // and the same final check as 055/056 runs before COMMIT.
+  assert.match(sql,/CREATE OR REPLACE VIEW hermes_history\.monthly_seller_activity_v1 WITH \(security_barrier = true\) AS/);
+  const verify=sql.indexOf('DO $verify$'),commit=sql.lastIndexOf('COMMIT;');
+  assert.ok(verify>0&&verify<commit,'057 verify before COMMIT');
+  for(const check of [/security_barrier ausente/,/concessão inesperada na ACL/,/acesso à tabela bruta/])
+   assert.match(sql.slice(verify,commit),check);
   assert.match(sql,/seller_view_missing_or_owner_mismatch/);
   assert.match(sql,/hermes_history_reader com atributos inesperados/);
   assert.doesNotMatch(sql,/^\s*(DROP|GRANT|REVOKE|ALTER ROLE|CREATE INDEX|CREATE MATERIALIZED VIEW)\b/m);
  }
- assert.match(forward,/INNER JOIN calendar ON left\(date_text, 10\) = calendar\.date_prefix/);
+ // Join on a key that is NULL for invalid text; store/seller rules on the groups:
+ // no selective row filter before the join (keeps hash joins, never a nested loop).
+ assert.match(forward,/INNER JOIN calendar ON keyed\.date_key = calendar\.date_prefix/);
+ assert.match(forward,/HAVING raw_store IN \(/);
+ const validCte=forward.slice(forward.indexOf('valid AS ('),forward.indexOf('\n)\nSELECT',forward.indexOf('valid AS (')));
+ assert.ok(validCte.includes('INNER JOIN calendar'),'valid CTE found');
+ assert.doesNotMatch(validCte,/\bWHERE\b/);
  assert.match(forward,/current_date - date '2000-01-01'/);
  assert.doesNotMatch(forward,/LEFT JOIN|FULL JOIN|date_text::date|to_date\(/);
  const original=migration('056_create_monthly_seller_activity_v1.sql')
-  .split('CREATE VIEW hermes_history.monthly_seller_activity_v1 AS\n')[1].split(';\n\nCOMMENT ON VIEW')[0];
- assert.equal(rollback.split('CREATE OR REPLACE VIEW hermes_history.monthly_seller_activity_v1 AS\n')[1]
-  .split(';\n\nCOMMIT')[0],original);
+  .split('CREATE VIEW hermes_history.monthly_seller_activity_v1 WITH (security_barrier = true) AS\n')[1].split(';\n\nCOMMENT ON VIEW')[0];
+ assert.ok(original&&original.length>500,'056 body found');
+ assert.equal(rollback.split('CREATE OR REPLACE VIEW hermes_history.monthly_seller_activity_v1 WITH (security_barrier = true) AS\n')[1]
+  .split(';\n\n-- Final check')[0],original);
+ // A cancelled sale never reaches the numeric cast in 057.
+ assert.match(forward,/WHEN coalesce\(cancelled_text IN \('true','1','sim','s'\), false\) THEN NULL::numeric/);
 });

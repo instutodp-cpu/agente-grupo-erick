@@ -74,6 +74,9 @@ async function verifySellerOptimization(pool,label){
  const metadata=async()=> (await pool.query(`SELECT c.oid,c.relowner,c.relacl::text,c.reloptions
   FROM pg_class c WHERE c.oid='hermes_history.monthly_seller_activity_v1'::regclass`)).rows;
  const before=await rows(),oldDefinition=await definition(),identity=await metadata();
+ // Not vacuous: the 056 definition carries security_barrier, which 057 and its
+ // rollback must re-declare (CREATE OR REPLACE replaces the view options).
+ assert.deepEqual(identity[0].reloptions,['security_barrier=true'],label+' 056 options');
  const v1=await pool.query("SELECT pg_get_viewdef('hermes_history.monthly_commercial_2025_2026_v1'::regclass,true) AS sql");
  await setRole(pool,'hermes_migration_runner',c=>c.query(
   'CREATE VIEW hermes_history.seller_dependency_probe AS SELECT * FROM hermes_history.monthly_seller_activity_v1'));
@@ -268,11 +271,14 @@ async function main(){
 
   // Production-sized synthetic history; no customer or production data.
   // Keep this gate on the actual runtime SQL, not a simplified benchmark.
+  // Sellers: about ten per store, codes shared by neighbouring stores, as in the
+  // audited data (148 codes, 3.742 store×month×seller aggregates); a ticket
+  // ranking (≥ 10 non-cancelled sales) has real rows in a single month too.
   await pool.query('TRUNCATE softcom_import.cadastro_de_vendas');
   await pool.query(`INSERT INTO softcom_import.cadastro_de_vendas
 SELECT CASE WHEN i%2=0 THEN to_char(d,'YYYY-MM-DD') ELSE to_char(d,'DD/MM/YYYY') END,
  (ARRAY['CALCADOS','SIRINHAEM','MAGAZINE','SPORTS-(DESATIVADO)','ERICK SPORTS','VARIEDADES'])[1+((i/84)%6)::int],
- (1+(i/504)%148)::text,
+ (1+((i/84)/6)%10+5*((i/84)%6))::text,
  CASE WHEN i%17=0 THEN 'sim' WHEN i%31=0 THEN NULL WHEN i%37=0 THEN '' ELSE 'false' END,
  ((100+(i%10000))/100.0)::numeric(18,2)::text
 FROM generate_series(0,439713) AS g(i)
@@ -315,6 +321,17 @@ ANALYZE softcom_import.cadastro_de_vendas;`);
     const started=performance.now();
     const result=await client.query({text,values,query_timeout:5000});
     const elapsed=Math.round(performance.now()-started);
+    if(name.startsWith('seller')){
+     // Independent of the runtime SQL: pairs store×seller with ≥ 10 non-cancelled sales.
+     // It also guards the plan: a filtered query straight on the view must stay
+     // under the same 5 s limit (it once became a nested loop over the raw table).
+     const independent=(await client.query({text:`SELECT least(10,count(*))::int AS n FROM (
+       SELECT raw_store,seller_code FROM hermes_history.monthly_seller_activity_v1
+       WHERE (month=$1::text OR (length($1::text)=4 AND LEFT(month,4)=$1::text))
+         AND ($2::text IS NULL OR raw_store=$2::text)
+       GROUP BY 1,2 HAVING sum(noncancelled)>=10) x`,values})).rows[0].n;
+     assert.equal(independent,rows,name+' synthetic data must fill the ranking (not vacuous)');
+    }
     assert.equal(result.rows.length,rows,name+' cardinality');
     for(const row of result.rows){
      assert.equal(BigInt(row.records),BigInt(row.cancelled)+BigInt(row.noncancelled));

@@ -1,5 +1,6 @@
 -- Manual rollback of 057 only. Not part of the forward migration sequence.
--- Restores the exact SELECT from 056 without dropping the view or its grants.
+-- Restores the exact SELECT and options (security_barrier) from 056 without
+-- dropping the view or its grants; the final check aborts on any deviation.
 -- Keep the seller feature disabled throughout rollback and verification.
 BEGIN;
 SET LOCAL lock_timeout = '2s';
@@ -23,7 +24,7 @@ BEGIN
 END
 $guard$;
 
-CREATE OR REPLACE VIEW hermes_history.monthly_seller_activity_v1 AS
+CREATE OR REPLACE VIEW hermes_history.monthly_seller_activity_v1 WITH (security_barrier = true) AS
 WITH raw AS MATERIALIZED (
   SELECT
     NULLIF(btrim(data_da_venda::text), '') AS date_text,
@@ -104,5 +105,35 @@ SELECT
   max(to_char(sale_day, 'YYYY-MM-DD'))::text AS last_day
 FROM valid
 GROUP BY 1, 2, 3, 4;
+
+-- Final check inside the same transaction: anything unexpected aborts it,
+-- so a wrong ACL, owner or option is never committed.
+DO $verify$
+DECLARE
+  v CONSTANT regclass := 'hermes_history.monthly_seller_activity_v1'::regclass;
+  reader CONSTANT oid := (SELECT oid FROM pg_roles WHERE rolname = 'hermes_history_reader');
+BEGIN
+  IF (SELECT relowner FROM pg_class WHERE oid = v) <>
+     (SELECT oid FROM pg_roles WHERE rolname = current_user) THEN
+    RAISE EXCEPTION 'monthly_seller_activity_v1: dono diferente do papel que aplica';
+  END IF;
+  IF NOT coalesce((SELECT 'security_barrier=true' = ANY (reloptions) FROM pg_class WHERE oid = v), false) THEN
+    RAISE EXCEPTION 'monthly_seller_activity_v1: security_barrier ausente';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_class c, aclexplode(c.relacl) a
+    WHERE c.oid = v AND a.grantee <> c.relowner
+      AND (a.grantee <> reader OR a.privilege_type <> 'SELECT' OR a.is_grantable)
+  ) THEN
+    RAISE EXCEPTION 'monthly_seller_activity_v1: concessão inesperada na ACL (só o dono e SELECT para hermes_history_reader)';
+  END IF;
+  IF NOT has_table_privilege('hermes_history_reader', v, 'SELECT') THEN
+    RAISE EXCEPTION 'monthly_seller_activity_v1: hermes_history_reader sem SELECT';
+  END IF;
+  IF has_table_privilege('hermes_history_reader', 'softcom_import.cadastro_de_vendas', 'SELECT') THEN
+    RAISE EXCEPTION 'hermes_history_reader com acesso à tabela bruta';
+  END IF;
+END
+$verify$;
 
 COMMIT;
