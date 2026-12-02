@@ -21,7 +21,9 @@ END
 $role$;
 REVOKE ALL ON SCHEMA hermes_history FROM PUBLIC;
 
-CREATE VIEW hermes_history.monthly_seller_activity_v1 AS
+-- security_barrier, like the existing V1 and product views: predicates of a
+-- caller never run before the view's own filters (store allowlist, dates).
+CREATE VIEW hermes_history.monthly_seller_activity_v1 WITH (security_barrier = true) AS
 WITH raw AS MATERIALIZED (
   SELECT
     NULLIF(btrim(data_da_venda::text), '') AS date_text,
@@ -117,12 +119,46 @@ BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
     EXECUTE 'REVOKE ALL ON hermes_history.monthly_seller_activity_v1 FROM authenticated';
   END IF;
+  -- Supabase default privileges may grant new relations to service_role too.
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+    EXECUTE 'REVOKE ALL ON hermes_history.monthly_seller_activity_v1 FROM service_role';
+  END IF;
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'hermes_history_reader') THEN
     EXECUTE 'GRANT USAGE ON SCHEMA hermes_history TO hermes_history_reader';
     EXECUTE 'GRANT SELECT ON hermes_history.monthly_seller_activity_v1 TO hermes_history_reader';
   END IF;
 END
 $grants$;
+
+-- Final check inside the same transaction: anything unexpected aborts it,
+-- so a wrong ACL, owner or option is never committed.
+DO $verify$
+DECLARE
+  v CONSTANT regclass := 'hermes_history.monthly_seller_activity_v1'::regclass;
+  reader CONSTANT oid := (SELECT oid FROM pg_roles WHERE rolname = 'hermes_history_reader');
+BEGIN
+  IF (SELECT relowner FROM pg_class WHERE oid = v) <>
+     (SELECT oid FROM pg_roles WHERE rolname = current_user) THEN
+    RAISE EXCEPTION 'monthly_seller_activity_v1: dono diferente do papel que aplica';
+  END IF;
+  IF NOT coalesce((SELECT 'security_barrier=true' = ANY (reloptions) FROM pg_class WHERE oid = v), false) THEN
+    RAISE EXCEPTION 'monthly_seller_activity_v1: security_barrier ausente';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_class c, aclexplode(c.relacl) a
+    WHERE c.oid = v AND a.grantee <> c.relowner
+      AND (a.grantee <> reader OR a.privilege_type <> 'SELECT' OR a.is_grantable)
+  ) THEN
+    RAISE EXCEPTION 'monthly_seller_activity_v1: concessão inesperada na ACL (só o dono e SELECT para hermes_history_reader)';
+  END IF;
+  IF NOT has_table_privilege('hermes_history_reader', v, 'SELECT') THEN
+    RAISE EXCEPTION 'monthly_seller_activity_v1: hermes_history_reader sem SELECT';
+  END IF;
+  IF has_table_privilege('hermes_history_reader', 'softcom_import.cadastro_de_vendas', 'SELECT') THEN
+    RAISE EXCEPTION 'hermes_history_reader com acesso à tabela bruta';
+  END IF;
+END
+$verify$;
 
 -- Rollback (manual, reviewed, never part of the forward migration):
 -- 1. Remove HERMES_HISTORY_SELLER_ENABLED and HERMES_HISTORY_SELLER_VIEW, then restart Hermes.

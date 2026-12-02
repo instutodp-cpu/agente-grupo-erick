@@ -99,6 +99,45 @@ test('isolated migration test exercises malformed data and non-superuser applica
   assert.match(sql,/cancelled.*noncancelled/s);
   assert.match(sql,/can_select/);
   assert.match(sql,/can_insert/);
+  // Worst-case default privileges and the in-transaction ACL check.
+  assert.match(sql,/ALTER DEFAULT PRIVILEGES FOR ROLE hermes_migration_runner GRANT ALL ON TABLES TO anon, authenticated, service_role/);
+  assert.match(sql,/concessão inesperada na ACL/);
+  assert.match(sql,/security_barrier=true/);
+});
+
+test('both migrations match the existing views and verify their own result before COMMIT',()=>{
+  for(const [name,view] of [['055_create_monthly_commercial_v2.sql','monthly_commercial_v2'],
+    ['056_create_monthly_seller_activity_v1.sql','monthly_seller_activity_v1']]){
+    const sql=migration(name);
+    // security_barrier like the V1 and product views found in production.
+    assert.match(sql,new RegExp('CREATE VIEW hermes_history\\.'+view+' WITH \\(security_barrier = true\\) AS'));
+    // Supabase default privileges may grant service_role: revoked like anon/authenticated.
+    assert.match(sql,new RegExp("REVOKE ALL ON hermes_history\\."+view+" FROM service_role"));
+    // The final check runs before COMMIT, in the same transaction.
+    const verify=sql.indexOf('DO $verify$'),commit=sql.lastIndexOf('COMMIT;');
+    assert.ok(verify>0&&verify<commit,name+' verify before COMMIT');
+    for(const check of [/dono diferente do papel que aplica/,/security_barrier ausente/,
+      /concessão inesperada na ACL/,/hermes_history_reader sem SELECT/,/acesso à tabela bruta/])
+      assert.match(sql.slice(verify,commit),check);
+    // Never alters role attributes (non-superuser postgres in Supabase).
+    assert.doesNotMatch(sql,/ALTER ROLE/);
+  }
+});
+
+test('the production application runbook carries the exact migration SQL and its gates',()=>{
+  const crypto=require('node:crypto');
+  const doc=fs.readFileSync(path.join(__dirname,'..','platform','docs','HERMES_BI_V2_PRODUCTION_APPLICATION.md'),'utf8');
+  for(const name of ['055_create_monthly_commercial_v2.sql','056_create_monthly_seller_activity_v1.sql']){
+    const file=fs.readFileSync(path.join(__dirname,'..','platform','migrations','hermes',name));
+    const sha=crypto.createHash('sha256').update(file).digest('hex');
+    // Appendix is a generated copy: same bytes (trailing newline aside) and same sha256 quoted.
+    assert.ok(doc.includes('```sql\n'+file.toString('utf8').trimEnd()+'\n```'),name+' appendix drifted');
+    assert.ok(doc.includes(name+'` (sha256 `'+sha+'`)'),name+' sha256 not quoted');
+  }
+  // The runbook never enables runtime flags and keeps the fail-closed gates.
+  for(const gate of [/Fase 0/,/Rollback/,/divergencias = 0/,/security_barrier=true/,/2\.500 ms/,/Flags V2\/vendedores: DESLIGADAS/])
+    assert.match(doc,gate);
+  assert.doesNotMatch(doc,/HERMES_HISTORY_COMMERCIAL_VIEW=hermes_history|SELLER_ENABLED=true/);
 });
 
 test('every aggregate consumer is bound to the configured source, never to process.env',()=>{

@@ -17,9 +17,22 @@ const createRoles=async pool=>{
 BEGIN
  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='anon') THEN CREATE ROLE anon NOLOGIN; END IF;
  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='authenticated') THEN CREATE ROLE authenticated NOLOGIN; END IF;
+ IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='service_role') THEN CREATE ROLE service_role NOLOGIN; END IF;
 END $roles$`);
  await pool.query('CREATE ROLE hermes_migration_runner NOLOGIN NOINHERIT CREATEROLE');
  await pool.query('GRANT CREATE ON DATABASE hermes_test TO hermes_migration_runner');
+};
+// Default privileges and grants of the test roles, so they can be dropped.
+const dropTestRoles=async pool=>{
+ await pool.query(`DO $drop$
+BEGIN
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname='hermes_migration_runner') THEN
+  EXECUTE 'DROP OWNED BY hermes_migration_runner';
+ END IF;
+END $drop$`);
+ await pool.query('DROP ROLE IF EXISTS hermes_migration_runner');
+ await pool.query('DROP ROLE IF EXISTS hermes_unexpected_grantee');
+ await pool.query('DROP ROLE IF EXISTS hermes_history_reader');
 };
 const setRole=async(pool,role,work)=>{
  const client=await pool.connect();
@@ -97,8 +110,7 @@ async function main(){
   await pool.query('DROP VIEW IF EXISTS hermes_history.monthly_commercial_v2');
   await pool.query('DROP SCHEMA IF EXISTS hermes_history CASCADE');
   await pool.query('DROP SCHEMA IF EXISTS softcom_import CASCADE');
-  await pool.query('DROP ROLE IF EXISTS hermes_migration_runner');
-  await pool.query('DROP ROLE IF EXISTS hermes_history_reader');
+  await dropTestRoles(pool);
   await createRoles(pool);
 
   await setRole(pool,'hermes_migration_runner',async client=>{
@@ -121,6 +133,25 @@ async function main(){
      ('invalid-date','CALCADOS','8','false','4.00'),
      ('2026-01-20','OUTRA LOJA','9','false','9.00'),
      ('2026-01-21','MAGAZINE','codigo-invalido','false','8.00')`);
+  });
+  // Worst case of Supabase default privileges, set after the raw table exists
+  // (as in production): every NEW relation of the applying role granted to the
+  // API roles. The migrations must revoke them from the views they create.
+  await pool.query('ALTER DEFAULT PRIVILEGES FOR ROLE hermes_migration_runner GRANT ALL ON TABLES TO anon, authenticated, service_role');
+  // Fail closed: an unexpected grantee (e.g. from default privileges) aborts
+  // the whole migration inside its transaction; nothing is created.
+  await pool.query('CREATE ROLE hermes_unexpected_grantee NOLOGIN');
+  await pool.query('ALTER DEFAULT PRIVILEGES FOR ROLE hermes_migration_runner GRANT SELECT ON TABLES TO hermes_unexpected_grantee');
+  await setRole(pool,'hermes_migration_runner',async client=>{
+   await assert.rejects(client.query(migration('055_create_monthly_commercial_v2.sql')),
+    error=>/concessão inesperada na ACL/.test(error.message));
+   await client.query('ROLLBACK');
+  });
+  assert.equal((await pool.query("SELECT to_regclass('hermes_history.monthly_commercial_v2') AS v")).rows[0].v,null);
+  await pool.query('ALTER DEFAULT PRIVILEGES FOR ROLE hermes_migration_runner REVOKE SELECT ON TABLES FROM hermes_unexpected_grantee');
+  await pool.query('DROP ROLE hermes_unexpected_grantee');
+
+  await setRole(pool,'hermes_migration_runner',async client=>{
    await client.query(migration('055_create_monthly_commercial_v2.sql'));
    await client.query(migration('056_create_monthly_seller_activity_v1.sql'));
   });
@@ -156,6 +187,8 @@ async function main(){
       ('anon','hermes_history.monthly_seller_activity_v1'),
       ('authenticated','hermes_history.monthly_commercial_v2'),
       ('authenticated','hermes_history.monthly_seller_activity_v1'),
+      ('service_role','hermes_history.monthly_commercial_v2'),
+      ('service_role','hermes_history.monthly_seller_activity_v1'),
       ('hermes_history_reader','softcom_import.cadastro_de_vendas'),
       ('anon','softcom_import.cadastro_de_vendas'),
       ('authenticated','softcom_import.cadastro_de_vendas')
@@ -170,6 +203,15 @@ async function main(){
    assert.equal(row.can_delete,false);
   }
 
+  // Same option as the existing V1 and product views; ACL only owner + reader.
+  const options=await pool.query(`SELECT c.relname,c.reloptions::text AS options,
+    (SELECT array_agg(DISTINCT coalesce(r.rolname::text,'PUBLIC') ORDER BY coalesce(r.rolname::text,'PUBLIC'))
+     FROM aclexplode(c.relacl) a LEFT JOIN pg_roles r ON r.oid=a.grantee) AS grantees
+    FROM pg_class c WHERE c.relnamespace='hermes_history'::regnamespace ORDER BY 1`);
+  assert.deepEqual(options.rows,[
+   {relname:'monthly_commercial_v2',options:'{security_barrier=true}',grantees:['hermes_history_reader','hermes_migration_runner']},
+   {relname:'monthly_seller_activity_v1',options:'{security_barrier=true}',grantees:['hermes_history_reader','hermes_migration_runner']}
+  ]);
   assert.equal((await asRole(pool,'hermes_history_reader',
    c=>c.query('SELECT count(*)::int AS n FROM hermes_history.monthly_commercial_v2'))).rows[0].n,2);
   assert.equal((await asRole(pool,'hermes_history_reader',
@@ -309,9 +351,7 @@ ANALYZE softcom_import.cadastro_de_vendas;`);
   await pool.query('DROP VIEW IF EXISTS hermes_history.monthly_commercial_v2');
   await pool.query('DROP SCHEMA IF EXISTS hermes_history CASCADE');
   await pool.query('DROP SCHEMA IF EXISTS softcom_import CASCADE');
-  await pool.query('REVOKE CREATE ON DATABASE hermes_test FROM hermes_migration_runner');
-  await pool.query('DROP ROLE IF EXISTS hermes_migration_runner');
-  await pool.query('DROP ROLE IF EXISTS hermes_history_reader');
+  await dropTestRoles(pool);
   await pool.end();
  }
 }
