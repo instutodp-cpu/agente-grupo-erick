@@ -497,7 +497,7 @@
     }
   ],
   "inventory": {
-    "platform_docs": 158,
+    "platform_docs": 160,
     "core_source_files": 734,
     "api_tests": 670,
     "github_workflows": 4,

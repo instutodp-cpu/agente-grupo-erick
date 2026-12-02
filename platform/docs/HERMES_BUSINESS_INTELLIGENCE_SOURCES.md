@@ -273,6 +273,33 @@ A validação desta PR aplicou as migrations no PostgreSQL descartável do CI e 
 
 O cache de cobertura usa um envelope versionado com a configuração allowlisted das fontes e seus cortes. Os testes cobrem ativação V1 → V2, rollback V2 → V1, reinício com a mesma fonte, falha de atualização, leitura desligada e descarte de caches antigos/incompatíveis. Na ausência de uma leitura compatível, permanece somente a cobertura conservadora de base; o histórico ampliado não é liberado pelo cache de outra fonte.
 
+### Agregados persistentes (migrations 057–059)
+
+Com 055/056 aplicadas em produção (02/12/2026), o benchmark real reprovou o
+desempenho: B1–B9 entre 3,9 e 8,4 s, com spill para disco.
+
+- **057 (altera a tabela de origem; exige aprovação humana):** um gatilho por
+  instrução registra, na mesma transação, cada transação que escreve em
+  `softcom_import.cadastro_de_vendas`.
+- **058:** mantém 055/056 exatamente como aplicadas, renomeadas para `*_live`.
+  O contrato do Hermes (mesmos nomes, colunas e grants do leitor) responde com
+  um retrato persistido enquanto o MVCC prova que nenhuma escrita confirmada
+  ficou de fora, e com as views ao vivo caso contrário. Sem estatísticas e sem
+  espera.
+- **059 (opcional):** um papel dedicado só para a atualização automática.
+- Nenhuma mudança no runtime.
+
+Documentos:
+
+- desenho, diagnóstico, alternativas e a correção do P0:
+  `HERMES_BI_PERSISTENT_AGGREGATES.md`;
+- aplicação em produção, benchmark real, automação e rollback:
+  `HERMES_BI_AGGREGATES_PRODUCTION_APPLICATION.md`.
+
+Depois de cada importação da fonte, o dono roda
+`SELECT * FROM hermes_history.refresh_history_aggregates();`, ou a automação
+aprovada roda `refresh_history_aggregates_if_stale()`.
+
 ### Memória e automemória presas à configuração vigente
 
 O runner lê as flags de fonte **uma vez**, no ponto de entrada
